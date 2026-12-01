@@ -13,10 +13,13 @@
 #                       ay sekmesini şablon alıp kopyalar.
 #   summary YYYY-MM[,..] Biten ayları yıllık özet sekmesine ekler (var olan bloğa dokunmaz;
 #                       SUMMARY_OVERWRITE=1 ile üzerine yazar). fill zaten bunu otomatik yapar.
-#   top10 YYYY-MM[,..]  Mevcut sekmelerin Top 10 bloğunu doğru satıra (ALL: K5, markalar: K7)
-#                       yeniden yazar. API çağrısı yapmaz; kayma onarımı için.
+#   top10 YYYY-MM[,..]  Mevcut sekmelerin Top 10 bloğunu (ALL: K5, markalar: K7) yeniden yazar.
+#                       Tag toplamları sekmeden okunur, yüzde paydası API'den çekilir.
 #   daily               Dünün ait olduğu ayı (ayın ilk 3 günü ise önceki ayı da)
 #                       yeniden üretir. İdempotent.
+#
+# Top 10 yüzdesi = tag toplamı / agent'ların aldığı chat sayısı ("Chats Received by Agents"
+# = Served - Only Bot). All Brands sekmesinde 3 markanın toplamı, marka sekmesinde o markanın sayısı.
 #
 # Sayım Reporting API ile yapılır (rowGroups: campaign x wrap-up option), bu yüzden
 # chat chat taramaya gerek yok; ay başına birkaç istek yeterli.
@@ -208,6 +211,56 @@ def fetch_counts(d_from, d_to, variant):
     time.sleep(0.3)
     return out
 
+# ── AGENT CHAT SAYISI (Top 10 yüzde paydası) ─────────────────
+def agent_chats_payload(d_from, d_to, campaign_ids):
+    """cs_weekly_comparison.py'deki served / botOnly sorgusunun aynısı (departman filtresi yok)."""
+    def cnd(name, field, op, values):
+        return {"name": name, "fieldName": field, "operate": op, "values": values}
+
+    def count(name, field, conds):
+        return {"name": name, "calculationType": "count", "valueType": "int", "fieldName": field,
+                "conditionExpression": " & ".join(c["name"] for c in conds),
+                "conditionMatchType": "all", "conditions": conds}
+
+    return {
+        "cubeEntities": [{
+            "name": "Chat",
+            "fields": [
+                count("chats", "Status", [cnd("Status0", "Status", "equals", ["0"]),
+                                          cnd("Duration>0", "Duration", "notEquals", ["0"])]),
+                count("botOnlyChats", "Id", [cnd("Status", "Status", "equals", ["0", "1", "2"]),
+                                             cnd("ChatType", "ChatType", "equals", ["1"])]),
+            ],
+            "filters": [
+                {"fieldName": "RequestedTime", "matchType": "between",
+                 "value": [api_date(d_from), api_date(d_to)]},
+                {"fieldName": "CampaignId", "matchType": "equals", "value": list(campaign_ids)},
+            ],
+        }],
+        "mergeType": "column",
+        "timezone": "FLE Standard Time",
+    }
+
+def fetch_agent_chats(y, m, upto=None):
+    """-> {sekme türü: agent'ların aldığı chat sayısı}. Ayın 1'inden upto'ya (yoksa ay sonuna) kadar."""
+    first = date(y, m, 1)
+    end = upto or date(y, m, calendar.monthrange(y, m)[1])
+    out = {}
+    for brand in BRAND_ORDER:
+        t = post_report(agent_chats_payload(first, end, CAMPAIGNS[brand])).get("total") or {}
+        served = int(t.get("chats") or 0)
+        bot_only = int(t.get("botOnlyChats") or 0)
+        received = served - bot_only
+        print(f"[PAYDA] {TR_MONTHS[m-1]} {y} {brand}: served {served} - only bot {bot_only} = {received}")
+        if received <= 0:
+            # yanlış yüzde yazmaktansa dur
+            raise RuntimeError(f"{brand} {y}-{m:02d}: agent chat sayısı alınamadı ({received}), Top 10 yazılmadı")
+        out[brand] = received
+        time.sleep(0.3)
+    out[ALL_PREFIX] = sum(out[b] for b in BRAND_ORDER)
+    print(f"[PAYDA] {TR_MONTHS[m-1]} {y} toplam (Chats Received by Agents): {out[ALL_PREFIX]}")
+    return out
+
 # ── GOOGLE SHEETS ────────────────────────────────────────────
 _svc = None
 def svc():
@@ -396,23 +449,23 @@ def ensure_tab(kind, y, m, tabs):
     print(f"[FILL] Yeni sekme: {title} (şablon: {tpl[1]})")
     return title, sid, True
 
-def top10_block(y, m, table_by_tag):
+def top10_block(y, m, table_by_tag, agent_chats):
+    """% = tag toplamı / agent'ların aldığı chat sayısı. VIP tag'leri listeye alınmaz."""
     totals = {t: sum(ws) for t, ws in table_by_tag.items() if not t.upper().startswith("VIP")}
-    base = sum(totals.values()) or 1
     top = sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
     rows = [[f"{EN_MON[m-1]} {y} / Top 10 Tags", "Totals", "%"]]
-    rows += [[t, c, c / base] for t, c in top]
+    rows += [[t, c, c / agent_chats] for t, c in top]
     return rows
 
 TOP10_ROW = {ALL_PREFIX: 5, "Betsat": 7, "Superbetin": 7, "Turkbet": 7}
 
-def write_top10(title, sid, kind, y, m, data):
+def write_top10(title, sid, kind, y, m, data, agent_chats):
     """Top 10 bloğunu K:M'e yazar. Şablondaki biçim ALL sekmesinde 5. satırda,
     marka sekmelerinde 7. satırda başlar (logo üstte durur) — o yüzden tür bazlı."""
     row = TOP10_ROW[kind]
     svc().spreadsheets().values().clear(
         spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!K1:M{SHEET_ROWS}", body={}).execute()
-    block = top10_block(y, m, data)
+    block = top10_block(y, m, data, agent_chats)
     svc().spreadsheets().values().update(
         spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!K{row}", valueInputOption="USER_ENTERED",
         body={"values": block}).execute()
@@ -425,7 +478,13 @@ def write_top10(title, sid, kind, y, m, data):
             "fields": "userEnteredFormat.numberFormat"}}]}).execute()
 
 def top10_repair(y, m):
-    """Mevcut sekmelerin kendi verisinden Top 10 bloğunu doğru satıra yeniden yazar (API çağrısı yok)."""
+    """Mevcut sekmelerin tag toplamlarından Top 10 bloğunu yeniden yazar; payda API'den gelir."""
+    yesterday = sofia_today() - timedelta(days=1)
+    if date(y, m, 1) > yesterday:
+        print(f"[TOP10] {y}-{m:02d} henüz başlamadı, atlanıyor")
+        return
+    last = date(y, m, calendar.monthrange(y, m)[1])
+    base = fetch_agent_chats(y, m, min(last, yesterday))
     tabs = list_tabs()
     for kind in TAB_KINDS:
         t = find_tab(tabs, kind, y, m)
@@ -433,7 +492,7 @@ def top10_repair(y, m):
             print(f"[TOP10] sekme yok: {kind} {TR_MONTHS[m-1]} {y}")
             continue
         _, data = read_tab(t[0])
-        write_top10(t[0], t[1], kind, y, m, data)
+        write_top10(t[0], t[1], kind, y, m, data, base[kind])
         print(f"[TOP10] {t[0]}: K{TOP10_ROW[kind]} satırına yazıldı")
         time.sleep(4)
 
@@ -451,6 +510,7 @@ def fill_month(y, m, variant, today=None):
           f"{' (ay devam ediyor)' if upto else ''}")
 
     weeks, table = collect_month(y, m, variant, upto)
+    base = fetch_agent_chats(y, m, upto)   # sekmelere dokunmadan önce: hata olursa hiçbir şey yazılmaz
     tabs = list_tabs()
 
     # Şablon sekmelerdeki tag listesi satır sürekliliği için birleşime katılır
@@ -490,7 +550,7 @@ def fill_month(y, m, variant, today=None):
             spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1", valueInputOption="USER_ENTERED",
             body={"values": values}).execute()
 
-        write_top10(title, sid, kind, y, m, data)
+        write_top10(title, sid, kind, y, m, data, base[kind])
         total = sum(sum(ws) for ws in data.values())
         print(f"[FILL] {title}: {len(tags)} tag satırı, toplam {total}")
         time.sleep(4)
