@@ -201,34 +201,40 @@ def build_payload(bot_id, d_from, d_to):
     }
 
 def call_report(payload):
-    """Report API çağrısı. Geçici hatalarda tekrar dener; 401/403/404'te anlamlı hata verir."""
+    """Report API çağrısı. Geçici hatalarda (404/5xx/ağ) uzun beklemeyle tekrar dener;
+    401/403'te anlamlı hata verir. Comm100 zaman zaman kısa süreli 404/500 döndürüyor."""
     last = None
-    for url in REPORT_URLS:
-        for attempt in range(3):
-            try:
-                r = requests.post(
-                    url, json=payload, timeout=90,
-                    headers={"Authorization": auth_header(),
-                             "Content-Type": "application/json",
-                             "Accept": "application/json"})
-            except Exception as e:
-                last = f"{type(e).__name__}: {e}"
-                time.sleep(2 * (attempt + 1))
-                continue
-            if r.status_code == 200:
+    waits = [0, 20, 60, 120]                 # tur başı bekleme (sn): toplam ~3 dk'ya kadar dener
+    for rnd, wait in enumerate(waits):
+        if wait:
+            print(f"[API] geçici hata ({last}); {wait} sn sonra tekrar (tur {rnd + 1}/{len(waits)})")
+            time.sleep(wait)
+        for url in REPORT_URLS:
+            for attempt in range(3):
                 try:
-                    return r.json()
-                except Exception:
-                    last = f"HTTP 200 ama JSON değil: {r.text[:200]}"
-                    break
-            last = f"HTTP {r.status_code}: {r.text[:300]}"
-            if r.status_code == 404:
-                break                       # yedek adrese geç
-            if r.status_code in (401, 403):
-                raise RuntimeError(
-                    f"Report API yetki hatası ({last}). API anahtarının Reporting yetkisi yok "
-                    f"veya Basic auth bu uçta kabul edilmiyor.")
-            time.sleep(2 * (attempt + 1))
+                    r = requests.post(
+                        url, json=payload, timeout=90,
+                        headers={"Authorization": auth_header(),
+                                 "Content-Type": "application/json",
+                                 "Accept": "application/json"})
+                except Exception as e:
+                    last = f"{type(e).__name__}: {e}"
+                    time.sleep(2 * (attempt + 1))
+                    continue
+                if r.status_code == 200:
+                    try:
+                        return r.json()
+                    except Exception:
+                        last = f"HTTP 200 ama JSON değil: {r.text[:200]}"
+                        break
+                last = f"HTTP {r.status_code}: {r.text[:300]}"
+                if r.status_code == 404:
+                    break                       # yedek adrese geç
+                if r.status_code in (401, 403):
+                    raise RuntimeError(
+                        f"Report API yetki hatası ({last}). API anahtarının Reporting yetkisi yok "
+                        f"veya Basic auth bu uçta kabul edilmiyor.")
+                time.sleep(2 * (attempt + 1))
     raise RuntimeError(f"Report API çağrısı başarısız: {last}")
 
 def parse_series(resp):
