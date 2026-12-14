@@ -6,9 +6,12 @@
 # v: güncel fiyat tablosu + merkezi maliyet hesabı (calc_cost), Gemini thinking token'ları
 #    output'a dahil, footer "Developed by Erhan Smith"
 # v: AKSIYON KURALI prompt satırı kaldırıldı (actions hiçbir yerde render edilmiyordu, gereksiz talimattı)
+# v: AI çıktısı normalize_ai() ile tek yerde düzeltilir (brandBreakdown / users / critical
+#    bazen metin listesi ya da sözlük dönüyordu → Word/HTML üretimi "string indices" hatasıyla düşüyordu)
 # ============================================================
 
 import os
+import re
 import json
 import base64
 import requests
@@ -391,6 +394,85 @@ def parse_json(text):
     except:
         return None
 
+# ── AI ÇIKTISINI NORMALİZE ET ─────────────────────────────────
+# AI bazen şemadaki sözlük listesi yerine ["SB: 3"] / {"SB": 3} / "SB: 3, BS: 2" gibi biçimler döndürüyor;
+# bunlar HTML ve Word üretiminde bd['brand'] / u['username'] okunurken "string indices" hatasıyla düşürüyordu.
+# Hepsi tek yerde, AI cevabı parse edilir edilmez düzeltilir.
+def _to_int(v, default=0):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+def _norm_brand_breakdown(raw):
+    if isinstance(raw, str):
+        raw = [p for p in re.split(r"[,;|]", raw) if p.strip()]
+    if isinstance(raw, dict):
+        raw = [{"brand": k, "count": v} for k, v in raw.items()]
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for bd in raw:
+        if isinstance(bd, dict):
+            b = str(bd.get("brand") or bd.get("name") or "").strip()
+            c = _to_int(bd.get("count"))
+        elif isinstance(bd, str):
+            m = re.match(r"\s*(.+?)\s*[:=\-–(]\s*(\d+)", bd)
+            b, c = (m.group(1).strip(), int(m.group(2))) if m else (bd.strip(), 0)
+        else:
+            continue
+        if b:
+            out.append({"brand": b, "count": c})
+    return out
+
+def _norm_people(raw, with_reason=False):
+    """users / critical listesi: dict dışındaki öğeleri ({"username": ...}) biçimine getirir."""
+    if isinstance(raw, str):
+        raw = [p for p in re.split(r"[,;\n]", raw) if p.strip()]
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for u in raw:
+        if isinstance(u, dict):
+            name = str(u.get("username") or u.get("name") or "").strip()
+            rec = {"username": name or "-", "brand": str(u.get("brand") or "SB").strip() or "SB"}
+            if with_reason:
+                rec["reason"] = str(u.get("reason") or "-")
+        elif isinstance(u, str) and u.strip():
+            rec = {"username": u.strip(), "brand": "SB"}
+            if with_reason:
+                rec["reason"] = "-"
+        else:
+            continue
+        out.append(rec)
+    return out
+
+def normalize_ai(data):
+    """AI cevabını (dict bekler) güvenli biçime getirir; dict değilse None döner."""
+    if not isinstance(data, dict):
+        return None
+    cats = data.get("categories")
+    if isinstance(cats, dict):
+        cats = [cats]
+    if not isinstance(cats, list):
+        cats = []
+    clean = []
+    for cat in cats:
+        if not isinstance(cat, dict):
+            continue
+        cat["name"]           = str(cat.get("name") or "Konu")
+        cat["count"]          = _to_int(cat.get("count"))
+        cat["brandBreakdown"] = _norm_brand_breakdown(cat.get("brandBreakdown"))
+        cat["users"]          = _norm_people(cat.get("users"))
+        if cat.get("shortNote") is not None:
+            cat["shortNote"] = str(cat["shortNote"])
+        clean.append(cat)
+    data["categories"] = clean
+    data["critical"]   = _norm_people(data.get("critical"), with_reason=True)
+    if data.get("summary") is not None and not isinstance(data["summary"], str):
+        data["summary"] = str(data["summary"])
+    return data
+
 def analyze_with_ai(rows, mode, lbl):
     if not rows:
         return None, "—", {}
@@ -398,7 +480,7 @@ def analyze_with_ai(rows, mode, lbl):
     for fn in [try_gemini, try_claude, try_groq]:
         result = fn(prompt)
         if result["success"]:
-            data = parse_json(result["text"])
+            data = normalize_ai(parse_json(result["text"]))
             if data:
                 data["modelUsed"] = result["model"]
                 usage = {
