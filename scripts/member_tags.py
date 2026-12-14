@@ -185,7 +185,7 @@ def fetch_chats(date_str):
         url = f"{SEARCH_BASE}&pageIndex={page}&pageSize=500"
         last = None
         chats = None
-        for attempt in range(3):
+        for attempt in range(5):
             try:
                 t_req = time.time()
                 r = requests.post(
@@ -201,7 +201,7 @@ def fetch_chats(date_str):
                 last = f"HTTP {r.status_code}: {r.text[:200]}"
             except Exception as e:
                 last = type(e).__name__
-            time.sleep(2 * (attempt + 1))
+            time.sleep([5, 15, 30, 60, 60][attempt])   # Comm100 derin sayfalarda geçici 500 verebiliyor
         if chats is None:
             raise RuntimeError(f"fetch sayfa {page}: {last}")
         if not chats:
