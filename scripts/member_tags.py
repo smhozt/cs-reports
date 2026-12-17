@@ -67,7 +67,8 @@ USER_CODE_FIELD_ID = "7192c568-9cca-4e6d-b68b-657d3654ee98"   # 04 User Code
 USERNAME_FIELD_ID  = "99c9204e-8cfc-44f6-b3d1-4b855df01cd5"   # 01 Username
 RISK_FIELD_ID      = ""                                       # 05 Risk Level (ad ile bulunur)
 # Risk Level artık N-kodu olarak geliyor (WATG): N1-N4 normal üye, N5 High Value, N6/N7/N8 = VIP3/VIP2/VIP1, N9 Old VIP.
-# Eski kayıtlarla aynı isimle görünsün diye (Normal / VIP...) çevrilir. Eski "VIP" = VIP1.
+# Ham_Veri ve Üye_Günlük'e HAM değer yazılır (N1..N9, eski kayıtlarda Normal/VIP...). Haftalık / Yoğun / Top20 sekmelerinde
+# son seviye eski isimlerle (Normal / VIP...) çevrilerek gösterilir. Eski "VIP" = VIP1.
 RISK_MAP = {"N1": "Normal", "N2": "Normal", "N3": "Normal", "N4": "Normal",
             "N5": "High Value", "N6": "VIP3", "N7": "VIP2", "N8": "VIP1", "N9": "Old VIP", "VIP": "VIP1"}
 def norm_risk(v):
@@ -331,7 +332,7 @@ def get_member_fields(c):
     return (
         extract_custom_var(c, USERNAME_FIELD_ID, " username"),
         extract_custom_var(c, USER_CODE_FIELD_ID, "user code"),
-        norm_risk(extract_custom_var(c, RISK_FIELD_ID, "risk level")),
+        extract_custom_var(c, RISK_FIELD_ID, "risk level"),   # HAM değer (N1..N9) yazılır; Tag paneli (Segmentler sekmesi) N1-N4 ayrımını buradan okur
     )
 
 def _fetch_chat_detail(cid, auth):
@@ -1031,7 +1032,7 @@ def style_tabs(svc, ids):
                 "ranges": [rng(st["risk"], st["risk"] + 1)],
                 "booleanRule": {"condition": {"type": "CUSTOM_FORMULA", "values": [{"userEnteredValue":
                                 # virgülsüz yazım: Sheet dili Türkçe ise ',' ayracı geçersiz sayılır
-                                f'=({L}2<>"")*({L}2<>"Normal")*({L}2<>"(bilinmiyor)")'}]},
+                                f'=({L}2<>"")*({L}2<>"Normal")*({L}2<>"(bilinmiyor)")*({L}2<>"N1")*({L}2<>"N2")*({L}2<>"N3")*({L}2<>"N4")'}]},
                                 "format": {"backgroundColor": _rgb("#fde9c8"),
                                            "textFormat": {"foregroundColor": _rgb("#8a4b00")}}}}}})
         for c in st["grad"]:
@@ -1126,7 +1127,7 @@ def _read_summary(svc, title):
     return out
 
 MEMBER_SEC = 14          # üye bloğunun başlık satırı (0 tabanlı → sayfada 15. satır)
-RISK_PLAIN = ("", "Normal", "(bilinmiyor)")
+RISK_PLAIN = ("", "Normal", "(bilinmiyor)", "N1", "N2", "N3", "N4")
 
 def write_top10(svc, ids, title, caption, rows, mcaption, mrows):
     """Sekmenin K1'inden başlayan iki blok:
