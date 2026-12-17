@@ -66,6 +66,13 @@ CAMPAIGNS = {
 USER_CODE_FIELD_ID = "7192c568-9cca-4e6d-b68b-657d3654ee98"   # 04 User Code
 USERNAME_FIELD_ID  = "99c9204e-8cfc-44f6-b3d1-4b855df01cd5"   # 01 Username
 RISK_FIELD_ID      = ""                                       # 05 Risk Level (ad ile bulunur)
+# Risk Level artık N-kodu olarak geliyor (WATG): N1-N4 normal üye, N5 High Value, N6/N7/N8 = VIP3/VIP2/VIP1, N9 Old VIP.
+# Eski kayıtlarla aynı isimle görünsün diye (Normal / VIP...) çevrilir. Eski "VIP" = VIP1.
+RISK_MAP = {"N1": "Normal", "N2": "Normal", "N3": "Normal", "N4": "Normal",
+            "N5": "High Value", "N6": "VIP3", "N7": "VIP2", "N8": "VIP1", "N9": "Old VIP", "VIP": "VIP1"}
+def norm_risk(v):
+    s = str(v or "").strip()
+    return RISK_MAP.get(s.upper(), s)
 DETAIL_WORKERS     = 4
 
 # Ayarlar
@@ -324,7 +331,7 @@ def get_member_fields(c):
     return (
         extract_custom_var(c, USERNAME_FIELD_ID, " username"),
         extract_custom_var(c, USER_CODE_FIELD_ID, "user code"),
-        extract_custom_var(c, RISK_FIELD_ID, "risk level"),
+        norm_risk(extract_custom_var(c, RISK_FIELD_ID, "risk level")),
     )
 
 def _fetch_chat_detail(cid, auth):
@@ -560,7 +567,7 @@ def weekly_rows(label, raw_rows):
     for r in sorted(raw_rows, key=lambda x: x[0]):
         mk = member_key(r[1], r[3], r[4])
         if mk and r[5] != "(bilinmiyor)":
-            last_risk[mk] = r[5]
+            last_risk[mk] = norm_risk(r[5])
     return dept_rows, last_risk
 
 def heavy_rows(label, raw_rows, last_risk):
@@ -633,7 +640,7 @@ def top20_rows(label, member_rows, raw_rows, n=TOP_N):
         if mk not in info or (r[4] and not info[mk][2]):
             info[mk] = (r[1], r[3], r[4])
         if r[5] != "(bilinmiyor)":
-            last_risk[mk] = r[5]
+            last_risk[mk] = norm_risk(r[5])
     tags = defaultdict(lambda: defaultdict(int))
     for r in raw_rows:
         mk = member_key(r[1], r[3], r[4])
