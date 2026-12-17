@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 # ============================================================
-# VIP QA & AI REPORT — GitHub Actions Port (v2)
-# GAS "VIP QA Report V69" scriptinin Python/Actions karşılığı.
+# VIP QA & AI REPORT — GitHub Actions Port (v3)
+# GAS "VIP QA Report V70" scriptinin Python/Actions karşılığı.
 #
-# v2: güncel fiyat tablosu + merkezi maliyet hesabı (calc_cost),
-#     Gemini thinking token'ları output'a dahil, mail footer'ında
-#     model bazlı input/output token + maliyet, "Developed by Erhan Smith"
+# v3 (V70 ile eşitlendi):
+#   - Botta çözülen (agent'sız) VIP chat'ler AI analizine GİRMEZ → 20 analiz
+#     kotası artık sadece gerçek agent chat'lerine harcanır.
+#   - Botta düşük puan (<=2) veren VIP üyeler mailde ayrı tablo olarak listelenir.
+#   - Mail konusuna " | Bot düşük puan: N" eklenir, AI_LOGS'a 10. kolon "Bot Düşük Puan".
 #
 # Neden taşındı:
 #   Apps Script'in 6 dakikalık sert zaman aşımı limiti try/catch ile
@@ -28,6 +30,8 @@ import time
 import traceback
 import requests
 import smtplib
+import re
+from html import escape as _html_escape
 from datetime import datetime, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -58,27 +62,13 @@ PORTAL_BASE   = f"https://dash15.lively-chat.com/ui/{SITE_ID}/livechat/history/c
 AI_LOGS_SHEET = "AI_LOGS"
 MAX_ANALYSES  = 20     # bir çalıştırmada en fazla kaç kritik chat AI ile analiz edilsin
 SLEEP_BETWEEN_ANALYSES = 2.0  # Comm100 + AI API'lerini yormamak için
+BOT_LIST_MAX_RATING = 2   # V70: botta bu puan ve altı alan VIP üyeler listelenir
+BOT_LIST_MAX_ROWS   = 150 # mailde en fazla kaç satır gösterilsin
 
 TR_MONTHS = ["Ocak","Subat","Mart","Nisan","Mayis","Haziran",
              "Temmuz","Agustos","Eylul","Ekim","Kasim","Aralik"]
 
 gemini_key_index = 0
-
-# ── FİYATLAR (USD / 1M token) ────────────────────────────────
-# Kaynak: Google AI / Anthropic / Groq resmi fiyat sayfaları (Kasım 2026)
-# Gemini 2.0 Flash fiyatı resmi sayfadan teyit edilemedi (Vertex: 0.15/0.60) — fallback modeli, nadiren devreye girer.
-AI_PRICES = {
-    "Gemini 2.5 Flash":   {"in": 0.30, "out": 2.50},
-    "Gemini 2.0 Flash":   {"in": 0.10, "out": 0.40},
-    "Claude Haiku 4.5":   {"in": 1.00, "out": 5.00},
-    "Groq Llama-4 Scout": {"in": 0.11, "out": 0.34},
-}
-
-def calc_cost(model_name, in_t, out_t):
-    p = AI_PRICES.get(model_name)
-    if not p:
-        return 0.0
-    return (in_t * p["in"] + out_t * p["out"]) / 1_000_000
 
 # ── DATE HELPERS (commqa.py ile aynı) ────────────────────────
 def sofia_yesterday():
@@ -185,6 +175,65 @@ def get_rating(c):
     return int(g) if g is not None else 0
 def get_raw_tags(c):
     return (c.get("chatWrapup") or {}).get("categoriesName") or ""
+
+# ── V70: botta çözülen chat tespiti + bot listesi yardımcıları ──
+# Agent'lı chat'lerde (direkt agent / bottan agent'a) en az bir insan agent vardır;
+# botta çözülenlerde yoktur.
+def human_agent_names(c):
+    names = []
+    agents = c.get("chatAgents")
+    if isinstance(agents, list):
+        names = [
+            (a.get("agent") or {}).get("displayName") or a.get("displayName") or a.get("name") or ""
+            for a in agents if not a.get("botId")
+        ]
+        names = [n for n in names if n]
+    if not names and c.get("agentName"):
+        names = [c["agentName"]]
+    return names
+
+def is_bot_only(c):
+    ct = c.get("chatType")
+    ct = "" if ct is None else str(ct).lower()
+    if "botonly" in ct:
+        return True
+    return len(human_agent_names(c)) == 0
+
+def chat_start_dt(c):
+    ts = c.get("startTime")
+    if not ts:
+        return None
+    try:
+        s = str(ts)
+        if s.startswith("/Date("):
+            return datetime.fromtimestamp(int(s[6:s.index(")")].split("+")[0].split("-")[0]) / 1000, tz=__import__("pytz").utc)
+        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+def chat_time_hhmm(c):
+    import pytz
+    dt = chat_start_dt(c)
+    if not dt:
+        return "-"
+    if dt.tzinfo is None:
+        dt = pytz.utc.localize(dt)
+    return dt.astimezone(pytz.timezone("Europe/Sofia")).strftime("%H:%M")
+
+def brand_from_chat(c):
+    u = str(c.get("requestingPageURL") or c.get("requestingPageUrl") or "").lower()
+    if "superbetin" in u: return "Superbetin"
+    if "betsat" in u:     return "Betsat"
+    if "turkbet" in u:    return "Turkbet"
+    return "-"
+
+def page_path(c):
+    u = str(c.get("requestingPageURL") or c.get("requestingPageUrl") or "")
+    m = re.match(r"^https?://[^/]+(/[^?#]*)", u)
+    return m.group(1) if m else ""
+
+def esc(x):
+    return _html_escape("" if x is None else str(x), quote=False)
 
 # ── TRANSCRIPT ────────────────────────────────────────────────
 def get_chat_transcript(chat_id):
@@ -331,11 +380,9 @@ def try_gemini(prompt):
                         text = cands[0]["content"]["parts"][0]["text"].strip()
                         gemini_key_index = (gemini_key_index + ki + 1) % len(GEMINI_KEYS)
                         usage = res.get("usageMetadata", {})
-                        in_t = usage.get("promptTokenCount", 0)
-                        # Faturalanan output = yanıt token'ları + düşünme (thinking) token'ları
-                        out_t = usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0)
+                        in_t, out_t = usage.get("promptTokenCount", 0), usage.get("candidatesTokenCount", 0)
+                        cost = (in_t * 0.075 / 1_000_000) + (out_t * 0.30 / 1_000_000)
                         model_name = "Gemini 2.5 Flash" if "2.5" in model else "Gemini 2.0 Flash"
-                        cost = calc_cost(model_name, in_t, out_t)
                         print(f"[AI] {model_name} — {in_t}+{out_t} token | ${cost:.6f}")
                         return {"success": True, "text": text, "model": model_name,
                                 "in_tokens": in_t, "out_tokens": out_t, "cost": cost}
@@ -361,7 +408,7 @@ def try_claude(prompt):
             res = r.json()
             in_t  = res.get("usage", {}).get("input_tokens", 0)
             out_t = res.get("usage", {}).get("output_tokens", 0)
-            cost  = calc_cost("Claude Haiku 4.5", in_t, out_t)
+            cost  = (in_t * 0.25 / 1_000_000) + (out_t * 1.25 / 1_000_000)
             print(f"[AI] Claude Haiku 4.5 — {in_t}+{out_t} token | ${cost:.6f}")
             return {"success": True, "text": res["content"][0]["text"].strip(), "model": "Claude Haiku 4.5",
                     "in_tokens": in_t, "out_tokens": out_t, "cost": cost}
@@ -384,7 +431,7 @@ def try_groq(prompt):
                 res = r.json()
                 in_t  = res.get("usage", {}).get("prompt_tokens", 0)
                 out_t = res.get("usage", {}).get("completion_tokens", 0)
-                cost  = calc_cost("Groq Llama-4 Scout", in_t, out_t)
+                cost  = (in_t * 0.59 / 1_000_000) + (out_t * 0.79 / 1_000_000)
                 print(f"[AI] Groq Llama-4 Scout — {in_t}+{out_t} token | ${cost:.6f}")
                 return {"success": True, "text": res["choices"][0]["message"]["content"].strip(),
                         "model": "Groq Llama-4 Scout", "in_tokens": in_t, "out_tokens": out_t, "cost": cost}
@@ -413,11 +460,28 @@ def analyze_with_ai(transcript, rating, tags, agent_name):
 
 # ── PROCESS ────────────────────────────────────────────────────
 def process_vip_chats(chats):
-    m = {"totalScanned": len(chats), "aiAnalyses": [], "inT": 0, "outT": 0,
-         "totalVirtualCost": 0.0, "totalCritical": 0, "modelStats": {}}
+    m = {"totalScanned": len(chats), "aiAnalyses": [], "botLow": [], "botChats": 0,
+         "inT": 0, "outT": 0, "totalVirtualCost": 0.0, "totalCritical": 0}
     for c in chats:
         rating   = get_rating(c)
         raw_tags = get_raw_tags(c)
+        # ── V70: botta çözülen chat → AI'a girmez; düşük puanlıysa satır satır listelenir ──
+        if is_bot_only(c):
+            m["botChats"] += 1
+            if 0 < rating <= BOT_LIST_MAX_RATING:
+                ps = c.get("postChatSurvey") or {}
+                dt = chat_start_dt(c)
+                m["botLow"].append({
+                    "ts":      dt.timestamp() if dt else 0,
+                    "time":    chat_time_hhmm(c),
+                    "brand":   brand_from_chat(c),
+                    "visitor": get_visitor(c),
+                    "chatId":  c.get("id") or c.get("chatId"),
+                    "rating":  rating,
+                    "page":    page_path(c),
+                    "comment": str(ps.get("comment") or ps.get("ratingComment") or ps.get("feedback") or "").strip(),
+                })
+            continue
         is_critical = (0 < rating <= 2) or ("game_fairness" in raw_tags) or ("ac_closure_request" in raw_tags)
         agent = get_agent(c)
         if is_critical and "VIP" in agent.upper():
@@ -429,15 +493,8 @@ def process_vip_chats(chats):
                 m["inT"] += ai_res["inT"]
                 m["outT"] += ai_res["outT"]
                 m["totalVirtualCost"] += ai_res["cost"]
-                if ai_res["modelUsed"]:
-                    ms = m["modelStats"].setdefault(ai_res["modelUsed"], {"inT": 0, "outT": 0, "cost": 0.0, "n": 0})
-                    ms["inT"]  += ai_res["inT"]
-                    ms["outT"] += ai_res["outT"]
-                    ms["cost"] += ai_res["cost"]
-                    ms["n"]    += 1
                 clean_tag = "Belirtilmemiş"
                 if raw_tags:
-                    import re
                     first_tag = raw_tags.split(",")[0].split("\n")[0]
                     match = re.search(r"\(([^)]+)\)", first_tag)
                     clean_tag = match.group(1) if match else first_tag.replace("(", "").replace(")", "")
@@ -448,37 +505,13 @@ def process_vip_chats(chats):
                 })
                 print(f"[AI] {get_visitor(c)} / {agent} → {ai_res['modelUsed'] or 'BAŞARISIZ'}")
                 time.sleep(SLEEP_BETWEEN_ANALYSES)
+    m["botLow"].sort(key=lambda b: b["ts"])
+    print(f"[PROCESS] {m['botChats']} chat botta çözüldü ({len(m['botLow'])} düşük puan), "
+          f"{m['totalCritical']} kritik agent chat, {len(m['aiAnalyses'])} AI analizi")
     return m
-
-# ── FOOTER (model bazlı token + maliyet) ──────────────────────
-def build_footer_html(m):
-    lines = ""
-    stats = m.get("modelStats") or {}
-    for model, s in stats.items():
-        lines += (
-            f"<div style='margin-top:6px; font-size:12px; color:#c4b5fd;'>"
-            f"{model} &nbsp;&middot;&nbsp; {s['inT']:,} input + {s['outT']:,} output token "
-            f"&nbsp;&middot;&nbsp; ${s['cost']:.6f}</div>"
-        )
-    if len(stats) > 1:
-        lines += (
-            f"<div style='margin-top:6px; font-size:12px; color:#c4b5fd; font-weight:bold;'>"
-            f"Toplam &nbsp;&middot;&nbsp; {m['inT']:,} input + {m['outT']:,} output token "
-            f"&nbsp;&middot;&nbsp; ${m['totalVirtualCost']:.6f}</div>"
-        )
-    return (
-        "<tr><td style='background:linear-gradient(135deg, #0f1e36 0%, #1e3a8a 100%); "
-        "padding:22px 30px; text-align:center;'>"
-        "<div style='color:#FFE600; font-size:14px; font-weight:800; letter-spacing:.5px;'>"
-        "VIP QA &amp; AI Alert &nbsp;&middot;&nbsp; G&uuml;nl&uuml;k</div>"
-        f"{lines}"
-        "<div style='margin-top:6px; font-size:11px; color:#a5b4fc;'>Developed by Erhan Smith</div>"
-        "</td></tr>"
-    )
 
 # ── HTML BUILD (orijinal GAS scriptiyle aynı görünüm) ─────────
 def build_html(m, date_label):
-    import re
     now = sofia_now_hhmm()
     if m["aiAnalyses"]:
         rows_html = ""
@@ -549,7 +582,42 @@ def build_html(m, date_label):
     else:
         critical_note = f"<b>{m['totalCritical']}</b> kritik chat tespit edildi ve tamamı analiz edildi."
 
-    footer_html = build_footer_html(m)
+    # ── V70: botta düşük puan veren VIP üyeler ──
+    bot_low  = m.get("botLow") or []
+    bot_note = ""
+    bot_section = ""
+    if bot_low:
+        bot_note = (f" Botta çözülen chat'lerde <b>{len(bot_low)}</b> düşük puan ({BOT_LIST_MAX_RATING} ve altı) aldı; "
+                    f"bunlar AI analizine girmeden aşağıda ayrıca listelendi.")
+        has_comment = any(b["comment"] for b in bot_low)
+        TDB = "padding:9px 12px; border-bottom:1px solid #f3f4f6; font-size:13px; color:#374151; vertical-align:top;"
+        THB = "background:#111827; color:#fff; padding:10px 12px; font-size:11px; letter-spacing:0.6px; text-align:left;"
+        rows = ""
+        for i, b in enumerate(bot_low[:BOT_LIST_MAX_ROWS]):
+            bg = "#ffffff" if i % 2 == 0 else "#f9fafb"
+            star = "#dc2626" if b["rating"] <= 1 else "#ea580c"
+            cm = b["comment"]
+            cm_td = (f"<td style='{TDB} color:#4b5563;'>{esc(cm[:120] + '…' if len(cm) > 120 else cm)}</td>"
+                     if has_comment else "")
+            rows += f"""<tr style='background:{bg};'>
+        <td style='{TDB} white-space:nowrap; color:#6b7280;'>{b['time']}</td>
+        <td style='{TDB} white-space:nowrap; font-weight:600;'>{esc(b['brand'])}</td>
+        <td style='{TDB} font-weight:700; color:#111827;'>{esc(b['visitor'])}</td>
+        <td style='{TDB} white-space:nowrap; font-weight:700; color:{star};'>{b['rating']} &#9733;</td>
+        <td style='{TDB} color:#6b7280; word-break:break-all;'>{esc(b['page'])}</td>
+        {cm_td}
+        <td style='{TDB} white-space:nowrap;'><a href="{PORTAL_BASE}?chatId={b['chatId']}" target="_blank" style="color:#2563eb;text-decoration:none;font-weight:bold;">{b['chatId']} &#128279;</a></td>
+      </tr>"""
+        more = (f"<div style='font-size:12px; color:#9ca3af; margin-top:8px;'>İlk {BOT_LIST_MAX_ROWS} satır gösterildi (toplam {len(bot_low)}).</div>"
+                if len(bot_low) > BOT_LIST_MAX_ROWS else "")
+        th_comment = f'<th style="{THB}">Yorum</th>' if has_comment else ""
+        bot_section = f"""<div style="font-size:15px; font-weight:800; color:#111827; margin:0 0 6px;">&#129302; Botta Düşük Puan Veren VIP Üyeler <span style="color:#6b7280; font-weight:600;">({len(bot_low)})</span></div>
+        <div style="font-size:12px; color:#6b7280; margin-bottom:12px;">Agent'a bağlanmadan botta kalan chat'ler. AI analizi yapılmaz, sadece liste.</div>
+        <table width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #e5e7eb; border-radius:10px; overflow:hidden; border-collapse:collapse; margin-bottom:40px;">
+          <tr><th style="{THB}">Saat</th><th style="{THB}">Marka</th><th style="{THB}">Müşteri</th><th style="{THB}">Puan</th><th style="{THB}">Sayfa</th>{th_comment}<th style="{THB}">Chat</th></tr>
+          {rows}
+        </table>{more}"""
+    bot_scan_note = f" (<b>{m['botChats']}</b> tanesi botta çözüldü)" if m.get("botChats") else ""
 
     return f"""<!DOCTYPE html><html><body style="margin:0;padding:0;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;">
   <table width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:40px 15px;">
@@ -560,20 +628,26 @@ def build_html(m, date_label):
       </td></tr>
       <tr><td style="padding:40px;">
         <div style="background:#eff6ff; border-left:4px solid #3b82f6; padding:18px 25px; border-radius:0 8px 8px 0; margin-bottom:35px; font-size:15px; color:#1e3a8a; line-height:1.6;">
-          Sistem bugün toplam <b>{m['totalScanned']} adet</b> VIP chat taradı. {critical_note}
+          Sistem bugün toplam <b>{m['totalScanned']} adet</b> VIP chat taradı{bot_scan_note}. {critical_note}{bot_note}
         </div>
+        {bot_section}
         <table width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #fee2e2; border-radius:10px; overflow:hidden; border-collapse:collapse;">
           {rows_html}
         </table>
+        <div style="text-align:center; font-size:13px; color:#9ca3af; margin-top:45px; padding-top:25px; border-top:1px dashed #e5e7eb;">
+          <strong>VIP QA SYSTEM v70 (GitHub Actions)</strong><br>Developed by Erhan
+        </div>
       </td></tr>
-      {footer_html}
     </table>
   </td></tr></table></body></html>"""
 
 # ── EMAIL ─────────────────────────────────────────────────────
 def send_email(html, date_label, m):
     alert_count = len(m["aiAnalyses"])
+    bot_count   = len(m.get("botLow") or [])
     subject = f"VIP AI Alert | {date_label} | " + (f"{alert_count} Kritik Durum Tespit Edildi ⚠️" if alert_count else "Risk Yok ✅")
+    if bot_count > 0:
+        subject += f" | Bot düşük puan: {bot_count}"
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
     msg["From"]    = GMAIL_USER
@@ -639,66 +713,50 @@ def rgb(hex_str):
     h = hex_str.lstrip("#")
     return {"red": int(h[0:2], 16) / 255, "green": int(h[2:4], 16) / 255, "blue": int(h[4:6], 16) / 255}
 
+LOG_HEADERS = ["Tarih", "Taranan Chat", "Kritik Toplam", "Analiz Edilen", "Süre (Saniye)",
+               "Okunan Token", "Yazılan Token", "Sanal Maliyet (Tasarruf $)", "Durum", "Bot Düşük Puan"]
+
 def log_to_sheet(date_str, m, duration_sec, status):
     try:
         svc = sheets_service()
         sid = ensure_sheet(svc, AI_LOGS_SHEET)
+        ncol = len(LOG_HEADERS)
         header_row_result = svc.spreadsheets().values().get(
-            spreadsheetId=SPREADSHEET_ID, range=f"'{AI_LOGS_SHEET}'!A1:I1"
+            spreadsheetId=SPREADSHEET_ID, range=f"'{AI_LOGS_SHEET}'!A1:J1"
         ).execute().get("values", [])
         header_row = header_row_result[0] if header_row_result else []
-        if not header_row:
-            # Sheet tamamen boş — tam 9 kolonlu header'ı sıfırdan yaz
-            svc.spreadsheets().values().update(
-                spreadsheetId=SPREADSHEET_ID, range=f"'{AI_LOGS_SHEET}'!A1",
-                valueInputOption="RAW",
-                body={"values": [["Tarih","Taranan Chat","Kritik Toplam","Analiz Edilen",
-                                   "Süre (Saniye)","Okunan Token","Yazılan Token",
-                                   "Sanal Maliyet (Tasarruf $)","Durum"]]},
-            ).execute()
-            svc.spreadsheets().batchUpdate(
-                spreadsheetId=SPREADSHEET_ID,
-                body={"requests": [{
+        # Sadece eksik/boş başlık hücrelerini doldur — mevcut geçmiş veriye ve başlıklara dokunma
+        # (boş sheet → 10 kolonun hepsi; eski 8/9 kolonlu sheet → sadece eksik olanlar, örn. J1 "Bot Düşük Puan")
+        missing = [i for i in range(ncol) if i >= len(header_row) or not str(header_row[i]).strip()]
+        if missing:
+            reqs = []
+            for i in missing:
+                col = chr(ord("A") + i)
+                svc.spreadsheets().values().update(
+                    spreadsheetId=SPREADSHEET_ID, range=f"'{AI_LOGS_SHEET}'!{col}1",
+                    valueInputOption="RAW", body={"values": [[LOG_HEADERS[i]]]},
+                ).execute()
+                reqs.append({
                     "repeatCell": {
                         "range": {"sheetId": sid, "startRowIndex": 0, "endRowIndex": 1,
-                                  "startColumnIndex": 0, "endColumnIndex": 9},
+                                  "startColumnIndex": i, "endColumnIndex": i + 1},
                         "cell": {"userEnteredFormat": {
                             "backgroundColor": rgb("#0f1e36"),
                             "textFormat": {"bold": True, "foregroundColor": rgb("#ffffff")},
                         }},
                         "fields": "userEnteredFormat.backgroundColor,userEnteredFormat.textFormat",
                     }
-                }]},
-            ).execute()
-        elif len(header_row) < 9 or "Durum" not in header_row:
-            # [FIX] Eski (GAS'tan kalma) 8 kolonlu header — mevcut geçmiş veriye
-            # dokunmadan sadece I1'e "Durum" başlığını ekle
-            svc.spreadsheets().values().update(
-                spreadsheetId=SPREADSHEET_ID, range=f"'{AI_LOGS_SHEET}'!I1",
-                valueInputOption="RAW", body={"values": [["Durum"]]},
-            ).execute()
-            svc.spreadsheets().batchUpdate(
-                spreadsheetId=SPREADSHEET_ID,
-                body={"requests": [{
-                    "repeatCell": {
-                        "range": {"sheetId": sid, "startRowIndex": 0, "endRowIndex": 1,
-                                  "startColumnIndex": 8, "endColumnIndex": 9},
-                        "cell": {"userEnteredFormat": {
-                            "backgroundColor": rgb("#0f1e36"),
-                            "textFormat": {"bold": True, "foregroundColor": rgb("#ffffff")},
-                        }},
-                        "fields": "userEnteredFormat.backgroundColor,userEnteredFormat.textFormat",
-                    }
-                }]},
-            ).execute()
-            print("[LOG] Eski header'a 'Durum' kolonu eklendi (I1)")
-        cost_str = f"${float(m.get('totalVirtualCost') or 0):.6f}"
+                })
+            svc.spreadsheets().batchUpdate(spreadsheetId=SPREADSHEET_ID, body={"requests": reqs}).execute()
+            print(f"[LOG] AI_LOGS header tamamlandı: {', '.join(LOG_HEADERS[i] for i in missing)}")
+        cost_str = f"${float(m.get('totalVirtualCost') or 0):.5f}"
         svc.spreadsheets().values().append(
             spreadsheetId=SPREADSHEET_ID, range=f"'{AI_LOGS_SHEET}'!A1",
             valueInputOption="RAW", insertDataOption="INSERT_ROWS",
             body={"values": [[date_str, m.get("totalScanned"), m.get("totalCritical"),
                                len(m.get("aiAnalyses", [])), duration_sec,
-                               m.get("inT"), m.get("outT"), cost_str, status]]},
+                               m.get("inT"), m.get("outT"), cost_str, status,
+                               len(m.get("botLow") or [])]]},
         ).execute()
         print(f"[LOG] AI_LOGS'a yazıldı — Durum: {status}")
     except Exception as e:
@@ -718,13 +776,13 @@ def main():
         send_email(html, date_label, metrics)
         duration = round(time.time() - t0, 1)
         log_to_sheet(date_str, metrics, duration, "Tamamlandı")
-        print(f"\n[DONE] {date_str} — {metrics['totalCritical']} kritik / {len(metrics['aiAnalyses'])} analiz edildi / {duration}s")
+        print(f"\n[DONE] {date_str} — {metrics['totalCritical']} kritik / {len(metrics['aiAnalyses'])} analiz edildi / {len(metrics['botLow'])} botta düşük puan / {duration}s")
     except Exception as e:
         duration = round(time.time() - t0, 1)
         tb_str = traceback.format_exc()
         print(f"[ERROR] {e}\n{tb_str}")
         try:
-            log_to_sheet(date_str, {"totalScanned": "-", "totalCritical": "-", "aiAnalyses": [],
+            log_to_sheet(date_str, {"totalScanned": "-", "totalCritical": "-", "aiAnalyses": [], "botLow": [],
                                      "inT": "-", "outT": "-", "totalVirtualCost": 0},
                          duration, f"HATA: {e}")
         except Exception as log_err:
