@@ -184,34 +184,33 @@ SEARCH_BASE = (
     f"&sortBy=startTime&sortOrder=asc"
 )
 
-def fetch_chats(date_str):
-    start_time, end_time = sofia_to_utc_range(date_str)
-    auth = comm100_auth()
+# Comm100 chats:search tek sorguda her chati vermiyor (yoğun günlerde ~10.000'den sonrası gelmiyordu),
+# bu yüzden gün saat saat çekilir; bir pencere sınıra yaklaşırsa ikiye bölünür.
+WINDOW_MAX = 9000
+
+def _search_window(auth, start, end):
+    """[start, end] (Sofya saatli datetime) penceresindeki chatler."""
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    body = {"startTime": start.astimezone(pytz.utc).strftime(fmt),
+            "endTime":   end.astimezone(pytz.utc).strftime(fmt)}
     result, seen, page = [], set(), 1
-    print(f"[FETCH] {date_str} ...")
     while page <= 60:
         url = f"{SEARCH_BASE}&pageIndex={page}&pageSize=500"
         last = None
         chats = None
         for attempt in range(5):
             try:
-                t_req = time.time()
-                r = requests.post(
-                    url,
-                    headers={"Authorization": auth, "Content-Type": "application/json"},
-                    json={"startTime": start_time, "endTime": end_time},
-                    timeout=90,
-                )
+                r = requests.post(url, headers={"Authorization": auth, "Content-Type": "application/json"},
+                                  json=body, timeout=90)
                 if r.status_code == 200:
                     chats = r.json().get("list", [])
-                    print(f"[API] chat sayfa {page}: {len(chats)} kayıt, {time.time()-t_req:.1f} sn")
                     break
                 last = f"HTTP {r.status_code}: {r.text[:200]}"
             except Exception as e:
                 last = type(e).__name__
             time.sleep([5, 15, 30, 60, 60][attempt])   # Comm100 derin sayfalarda geçici 500 verebiliyor
         if chats is None:
-            raise RuntimeError(f"fetch sayfa {page}: {last}")
+            raise RuntimeError(f"fetch {body['startTime']} sayfa {page}: {last}")
         if not chats:
             break
         before = len(result)
@@ -224,10 +223,37 @@ def fetch_chats(date_str):
             break
         # Comm100 son sayfadan sonra da dolu (tekrarlı) sayfa döndürüyor: yeni chat gelmiyorsa bitti
         if len(result) == before:
-            print(f"[FETCH] sayfa {page}: yeni chat yok, tarama bitti")
             break
         page += 1
         time.sleep(0.2)
+    # Pencere çok doluysa eksik kalmış olabilir → ikiye bölüp yeniden çek
+    if len(result) >= WINDOW_MAX:
+        span = end - start
+        if span <= timedelta(minutes=2):
+            raise RuntimeError(f"fetch {body['startTime']}: 2 dakikalık pencerede {len(result)} chat, eksiksiz çekilemiyor")
+        mid = (start + span / 2).replace(microsecond=0)
+        return _search_window(auth, start, mid) + _search_window(auth, mid, end)
+    return result
+
+def fetch_chats(date_str):
+    auth = comm100_auth()
+    day = TZ.localize(datetime.strptime(date_str, "%Y-%m-%d"))
+    nxt = TZ.localize(datetime.strptime(date_str, "%Y-%m-%d") + timedelta(days=1))
+    result, seen = [], set()
+    print(f"[FETCH] {date_str} ...")
+    start = day
+    while start < nxt:
+        end = min(TZ.normalize(start + timedelta(hours=1)), nxt)
+        got = _search_window(auth, start, end)      # sınırdaki chat iki pencerede gelebilir → id ile tekilleştirilir
+        added = 0
+        for c in got:
+            cid = str(c.get("id") or c.get("chatId") or "")
+            if cid not in seen:
+                seen.add(cid)
+                result.append(c)
+                added += 1
+        print(f"[API] {start:%H:%M}: {added} chat")
+        start = end
     result = [c for c in result if in_sofia_range(c.get("startTime") or c.get("start_time"), date_str)]
     print(f"[FETCH] {date_str}: {len(result)} chat")
     return result
