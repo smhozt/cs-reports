@@ -16,6 +16,8 @@
 # v6: fetch erken durur — hedef gün bittikten sonra art arda 3 sayfa hedef güne
 #     ait chat yoksa taramayı keser (süre ~220 sn -> ~80 sn, yalancı "70 sayfa
 #     limiti" uyarısı kalktı). Gerçek limit çarpması uyarısı aynen duruyor.
+# v7: gün saat saat çekilir (tek aramada ~10.000 sınırı), HTTP hatasında tekrar
+#     deneme, isteğe bağlı tarih: python commqa.py 2026-12-24
 # ============================================================
 
 import os
@@ -297,89 +299,87 @@ def repeat_cell(sheet_id, r1, c1, r2, c2, bg=None, fg=None,
     }
 
 # ── COMM100 FETCH ────────────────────────────────────────────
+# Comm100 chats:search tek sorguda her chati vermiyor (yoğun günlerde ~10.000'den sonrası gelmiyor),
+# bu yüzden gün saat saat çekilir; bir pencere sınıra yaklaşırsa ikiye bölünür.
+WINDOW_MAX = 9000
+
+def _search_window(auth, base, start, end):
+    """[start, end] (Sofya saatli datetime) penceresindeki chatler. Çekilemezse hata verir."""
+    import pytz
+    fmt  = "%Y-%m-%dT%H:%M:%SZ"
+    body = {"startTime": start.astimezone(pytz.utc).strftime(fmt),
+            "endTime":   end.astimezone(pytz.utc).strftime(fmt)}
+    result, seen, page = [], set(), 1
+    while page <= 60:
+        chats, last = None, None
+        for attempt in range(5):
+            try:
+                r = requests.post(
+                    f"{base}&pageIndex={page}&pageSize=500",
+                    headers={"Authorization": auth, "Content-Type": "application/json"},
+                    json=body, timeout=90,
+                )
+                if r.status_code == 200:
+                    chats = r.json().get("list", [])
+                    break
+                last = f"HTTP {r.status_code}: {r.text[:200]}"
+            except Exception as e:
+                last = type(e).__name__
+            time.sleep([5, 15, 30, 60, 60][attempt])
+        if chats is None:
+            raise RuntimeError(f"fetch {body['startTime']} sayfa {page}: {last}")
+        if not chats:
+            break
+        before = len(result)
+        for c in chats:
+            cid = str(c.get("id") or c.get("chatId") or "")
+            if cid and cid not in seen:
+                seen.add(cid)
+                result.append(c)
+        # son sayfa, ya da Comm100'ün tekrarlı sayfası (yeni chat yok)
+        if len(chats) < 500 or len(result) == before:
+            break
+        page += 1
+        time.sleep(0.2)
+    if len(result) >= WINDOW_MAX:          # eksik kalmış olabilir → pencereyi böl
+        span = end - start
+        if span.total_seconds() <= 120:
+            raise RuntimeError(f"fetch {body['startTime']}: pencere bölünemiyor ({len(result)} chat)")
+        mid = (start + span / 2).replace(microsecond=0)
+        return _search_window(auth, base, start, mid) + _search_window(auth, base, mid, end)
+    return result
+
+def _search_day(auth, base, date_str):
+    """Sofya gününün tüm chatleri, eskiden yeniye, tekrarsız."""
+    import pytz
+    tz  = pytz.timezone("Europe/Sofia")
+    day = datetime.strptime(date_str, "%Y-%m-%d")
+    start, stop = tz.localize(day), tz.localize(day + timedelta(days=1))
+    result, seen = [], set()
+    while start < stop:
+        end = min(tz.normalize(start + timedelta(hours=1)), stop)
+        added = 0
+        for c in _search_window(auth, base, start, end):
+            cid = str(c.get("id") or c.get("chatId") or "")
+            if cid not in seen:            # sınırdaki chat iki pencerede gelebilir
+                seen.add(cid)
+                if in_sofia_range(c.get("startTime") or c.get("start_time"), date_str):
+                    result.append(c)
+                    added += 1
+        print(f"[FETCH] {start:%H:%M}: {added} chat ({len(result)} toplam)")
+        start = end
+    result.sort(key=lambda c: c.get("startTime") or c.get("start_time") or "")
+    return result
+
 def fetch_all_chats(date_str):
-    start_time, end_time = sofia_to_utc_range(date_str)
-    auth   = comm100_auth()
-    result = []
-    seen   = set()
-    page   = 1
-    MAX_PAGES = 70  # güvenlik tavanı — 18k+ chat'lik günlerde bile geniş pay bırakır
-    EMPTY_STOP = 3  # hedef gün bulunduktan sonra art arda bu kadar sayfa bugün-boş gelirse dur
-    empty_run  = 0
-    base   = (
+    base = (
         f"https://dash15.lively-chat.com/api/LiveChat/chats:search"
         f"?siteId={SITE_ID}"
         f"&include=chatWrapupCategory&include=postChatSurvey&include=chatAgent"
         f"&sortBy=startTime&sortOrder=asc"
     )
-
-    import pytz as _pytz
-    _target_tz = _pytz.timezone("Europe/Sofia")
-
     print(f"[FETCH] {date_str} chatleri çekiliyor...")
-    while page <= MAX_PAGES:
-        url = f"{base}&pageIndex={page}&pageSize=500"
-        try:
-            r = requests.post(
-                url,
-                headers={"Authorization": auth, "Content-Type": "application/json"},
-                json={"startTime": start_time, "endTime": end_time},
-                timeout=90,
-            )
-            if r.status_code != 200:
-                raise RuntimeError(f"HTTP {r.status_code} sayfa {page}: {r.text[:200]}")
-            chats = r.json().get("list", [])
-            if not chats:
-                break
-
-            page_in    = 0
-            page_after = 0  # hedef tarihten SONRA olan chatler
-            for c in chats:
-                cid = str(c.get("id") or c.get("chatId") or "")
-                ts  = c.get("startTime") or c.get("start_time") or ""
-                if not cid or cid in seen:
-                    continue
-                if in_sofia_range(ts, date_str):
-                    seen.add(cid)
-                    result.append(c)
-                    page_in += 1
-                elif ts:
-                    try:
-                        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                        chat_date = dt.astimezone(_target_tz).strftime("%Y-%m-%d")
-                        if chat_date > date_str:
-                            page_after += 1
-                        # chat_date < date_str onceki gun, normal, saymiyoruz
-                    except Exception:
-                        pass
-
-            print(f"[FETCH] Sayfa {page}: {len(chats)} chat | bugun:{page_in} sonraki:{page_after} ({len(result)} toplam)")
-
-            # Sadece hedef tarihten SONRA gelen chatler varsa ve bugün yok ise dur
-            # len(result) > 0 sarti: hic bugun chat bulamadan durmasın
-            if page_after > 0 and page_in == 0 and len(result) > 0:
-                print("[FETCH] Hedef tarih geçildi, durduruluyor.")
-                break
-            # Hedef gün bulundu ve art arda EMPTY_STOP sayfa boyunca hedef güne ait chat yok
-            # (listede daha eski günlere geçilmiş) -> kalan sayfaları çekmeye gerek yok
-            if len(result) > 0 and page_in == 0:
-                empty_run += 1
-                if empty_run >= EMPTY_STOP:
-                    print(f"[FETCH] Hedef gün bitti ({EMPTY_STOP} boş sayfa), durduruluyor.")
-                    break
-            else:
-                empty_run = 0
-            if len(chats) < 500:
-                break
-            page += 1
-            time.sleep(0.3)
-        except Exception as e:
-            raise RuntimeError(f"fetch_all_chats sayfa {page}: {e}") from e
-    else:
-        # while koşulu (page <= MAX_PAGES) doğal olarak yanlış olunca çalışır —
-        # yani break ile değil, limite gerçekten çarparak çıkıldıysa buraya düşer.
-        print(f"[FETCH] ⚠️ UYARI: {MAX_PAGES} sayfa limitine ulaşıldı — veri eksik kalmış olabilir!")
-
+    result = _search_day(comm100_auth(), base, date_str)
     print(f"[FETCH] Toplam {len(result)} chat çekildi")
     return result
 
@@ -908,7 +908,7 @@ def send_error_email(date_str, error_msg, tb_str):
 # ── MAIN ─────────────────────────────────────────────────────
 def main():
     t0       = time.time()
-    date_str = sofia_yesterday()
+    date_str = sys.argv[1] if len(sys.argv) > 1 else sofia_yesterday()
     print(f"\n{'='*55}\nCOMMQA — {date_str}\n{'='*55}\n")
 
     try:
