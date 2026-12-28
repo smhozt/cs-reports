@@ -181,23 +181,39 @@ SEARCH_BASE = (
     f"https://dash15.lively-chat.com/api/LiveChat/chats:search"
     f"?siteId={SITE_ID}"
     f"&include=chatWrapupCategory&include=chatFieldResult&include=campaign&include=chatAgent&include=postChatSurvey"
-    f"&sortBy=startTime&sortOrder=asc"
+    f"&sortBy=startTime&sortOrder=desc"
 )
 
-# Comm100 chats:search tek sorguda her chati vermiyor (yoğun günlerde ~10.000'den sonrası gelmiyordu),
-# bu yüzden gün saat saat çekilir; bir pencere sınıra yaklaşırsa ikiye bölünür.
-WINDOW_MAX = 9000
+# Comm100 chats:search istekteki tarih aralığını dikkate almıyor: en yeni chatten geriye doğru sayfalıyor.
+# Eskiden 60 sayfada (30.000 chat) kesildiği için yoğun haftada eski günler boş geliyor ve Sheet'ten
+# siliniyordu. Artık istenen en eski günün başlangıcı geçilene kadar tek geçişte sayfalanır ve chatler
+# Sofya gününe göre ayrılır. Tam okunamazsa hata verir, hiçbir şey yazılmaz.
+MAX_PAGES = 1500          # güvenlik tavanı (750.000 chat)
+_DAY_CACHE = {}
 
-def _search_window(auth, start, end):
-    """[start, end] (Sofya saatli datetime) penceresindeki chatler."""
-    fmt = "%Y-%m-%dT%H:%M:%SZ"
-    body = {"startTime": start.astimezone(pytz.utc).strftime(fmt),
-            "endTime":   end.astimezone(pytz.utc).strftime(fmt)}
-    result, seen, page = [], set(), 1
-    while page <= 60:
+def _start_dt(c):
+    s = c.get("startTime") or c.get("start_time") or ""
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except Exception:
+        return None
+    return dt if dt.tzinfo else pytz.utc.localize(dt)
+
+def prefetch(days):
+    want = sorted(set(days) - set(_DAY_CACHE))
+    if not want:
+        return
+    lo = TZ.localize(datetime.strptime(want[0], "%Y-%m-%d"))
+    # aralık bir gün geniş gönderilir: Comm100 aralığı ileride uygulamaya başlarsa da günün öncesi görülsün
+    before = (datetime.strptime(want[0], "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+    body = {"startTime": sofia_to_utc_range(before)[0], "endTime": sofia_to_utc_range(want[-1])[1]}
+    auth = comm100_auth()
+    buckets = {d: [] for d in want}
+    seen, page, oldest = set(), 1, None
+    print(f"[FETCH] {want[0]} .. {want[-1]} (en yeniden geriye) ...")
+    while page <= MAX_PAGES:
         url = f"{SEARCH_BASE}&pageIndex={page}&pageSize=500"
-        last = None
-        chats = None
+        chats, last = None, None
         for attempt in range(5):
             try:
                 r = requests.post(url, headers={"Authorization": auth, "Content-Type": "application/json"},
@@ -210,51 +226,42 @@ def _search_window(auth, start, end):
                 last = type(e).__name__
             time.sleep([5, 15, 30, 60, 60][attempt])   # Comm100 derin sayfalarda geçici 500 verebiliyor
         if chats is None:
-            raise RuntimeError(f"fetch {body['startTime']} sayfa {page}: {last}")
-        if not chats:
-            break
-        before = len(result)
+            raise RuntimeError(f"fetch sayfa {page}: {last}")
+        times = [t for t in (_start_dt(c) for c in chats) if t]
+        if page == 1 and len(times) > 1 and times[0] < times[-1]:
+            raise RuntimeError("Comm100 sıralaması değişmiş (eskiden yeniye geliyor), veri yazılmadı")
+        new = 0
         for c in chats:
             cid = str(c.get("id") or c.get("chatId") or "")
-            if cid and cid not in seen:
-                seen.add(cid)
-                result.append(c)
-        if len(chats) < 500:
-            break
-        # Comm100 son sayfadan sonra da dolu (tekrarlı) sayfa döndürüyor: yeni chat gelmiyorsa bitti
-        if len(result) == before:
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            new += 1
+            t = _start_dt(c)
+            if t:
+                d = t.astimezone(TZ).strftime("%Y-%m-%d")
+                if d in buckets:
+                    buckets[d].append(c)
+        if times:
+            oldest = min(times) if oldest is None else min(oldest, min(times))
+        if page % 20 == 0 and oldest:
+            print(f"[API] sayfa {page}: {oldest.astimezone(TZ):%d.%m %H:%M} tarihine inildi")
+        if new == 0 or len(chats) < 500 or (times and max(times) < lo):
             break
         page += 1
         time.sleep(0.2)
-    # Pencere çok doluysa eksik kalmış olabilir → ikiye bölüp yeniden çek
-    if len(result) >= WINDOW_MAX:
-        span = end - start
-        if span <= timedelta(minutes=2):
-            raise RuntimeError(f"fetch {body['startTime']}: 2 dakikalık pencerede {len(result)} chat, eksiksiz çekilemiyor")
-        mid = (start + span / 2).replace(microsecond=0)
-        return _search_window(auth, start, mid) + _search_window(auth, mid, end)
-    return result
+    if oldest is None or oldest >= lo:
+        reached = f"{oldest.astimezone(TZ):%d.%m %H:%M}" if oldest else "-"
+        raise RuntimeError(f"{want[0]} başına kadar inilemedi (sayfa {page}, en eski {reached}), veri yazılmadı")
+    empty = [d for d in want if not buckets[d]]
+    if empty:
+        raise RuntimeError(f"0 chat dönen gün: {', '.join(empty)} (mevcut veri silinmesin diye durduruldu)")
+    _DAY_CACHE.update(buckets)
+    print(f"[FETCH] {page} sayfa okundu: " + " · ".join(f"{d[5:]}={len(buckets[d])}" for d in want))
 
 def fetch_chats(date_str):
-    auth = comm100_auth()
-    day = TZ.localize(datetime.strptime(date_str, "%Y-%m-%d"))
-    nxt = TZ.localize(datetime.strptime(date_str, "%Y-%m-%d") + timedelta(days=1))
-    result, seen = [], set()
-    print(f"[FETCH] {date_str} ...")
-    start = day
-    while start < nxt:
-        end = min(TZ.normalize(start + timedelta(hours=1)), nxt)
-        got = _search_window(auth, start, end)      # sınırdaki chat iki pencerede gelebilir → id ile tekilleştirilir
-        added = 0
-        for c in got:
-            cid = str(c.get("id") or c.get("chatId") or "")
-            if cid not in seen:
-                seen.add(cid)
-                result.append(c)
-                added += 1
-        print(f"[API] {start:%H:%M}: {added} chat")
-        start = end
-    result = [c for c in result if in_sofia_range(c.get("startTime") or c.get("start_time"), date_str)]
+    prefetch([date_str])
+    result = sorted(_DAY_CACHE[date_str], key=lambda c: c.get("startTime") or "")
     print(f"[FETCH] {date_str}: {len(result)} chat")
     return result
 
@@ -1341,6 +1348,7 @@ def main():
             ids = get_tab_ids(svc)
             for t in ALL_TABS:
                 ensure_tab(svc, t, ids)
+            prefetch(days)
             for d in days:
                 process_ratings(svc, ids, d)
             prune_raw(svc, ids, days[-1])
@@ -1391,6 +1399,7 @@ def main():
         if new_tabs:
             style_tabs(svc, ids)    # yeni açılan sekmelere görünüm uygula
 
+        prefetch(days)      # tüm günler tek geçişte; hata olursa Sheet'e hiç dokunulmaz
         total = 0
         for d in days:
             total += process_day(svc, ids, d)
