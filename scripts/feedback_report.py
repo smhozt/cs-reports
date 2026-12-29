@@ -43,19 +43,22 @@ TR_MONTHS = ["Ocak","Subat","Mart","Nisan","Mayis","Haziran",
 
 # ── FİYATLAR (USD / 1M token) ────────────────────────────────
 # Kaynak: Google AI / Anthropic / Groq resmi fiyat sayfaları (Kasım 2026)
-# Gemini 2.0 Flash fiyatı resmi sayfadan teyit edilemedi (Vertex: 0.15/0.60) — fallback modeli, nadiren devreye girer.
+# Gemini 3.6 Flash: tanıtım fiyatı 31 Aralık 2026'ya kadar, 1 Ocak 2027'den itibaren $1.50/$7.50
 AI_PRICES = {
     "Gemini 2.5 Flash":   {"in": 0.30, "out": 2.50},
-    "Gemini 2.0 Flash":   {"in": 0.10, "out": 0.40},
+    "Gemini 3.6 Flash":   {"in": 0.75, "out": 3.75},
     "Claude Haiku 4.5":   {"in": 1.00, "out": 5.00},
-    "Groq Llama-4 Scout": {"in": 0.11, "out": 0.34},
+    "Groq GPT-OSS 120B":  {"in": 0.33, "out": 0.71},
 }
 
 def calc_cost(model_name, in_t, out_t):
     p = AI_PRICES.get(model_name)
     if not p:
         return 0.0
-    return (in_t * p["in"] + out_t * p["out"]) / 1_000_000
+    in_p, out_p = p["in"], p["out"]
+    if model_name == "Gemini 3.6 Flash" and datetime.utcnow() >= datetime(2027, 1, 1):
+        in_p, out_p = 1.50, 7.50
+    return (in_t * in_p + out_t * out_p) / 1_000_000
 
 # ── DATE HELPERS ─────────────────────────────────────────────
 def get_sofia_today():
@@ -295,7 +298,7 @@ def build_prompt(rows, mode, lbl):
 
 def try_gemini(prompt):
     global gemini_key_index
-    models = ["gemini-2.5-flash", "gemini-2.0-flash"]
+    models = ["gemini-2.5-flash", "gemini-3.6-flash"]
     for ki in range(len(GEMINI_KEYS)):
         key = GEMINI_KEYS[(gemini_key_index + ki) % len(GEMINI_KEYS)]
         for model in models:
@@ -325,7 +328,7 @@ def try_gemini(prompt):
                         in_t   = usage.get("promptTokenCount", 0)
                         # Faturalanan output = yanıt token'ları + düşünme (thinking) token'ları
                         out_t  = usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0)
-                        model_name = "Gemini 2.5 Flash" if "2.5" in model else "Gemini 2.0 Flash"
+                        model_name = "Gemini 2.5 Flash" if "2.5" in model else "Gemini 3.6 Flash"
                         cost   = calc_cost(model_name, in_t, out_t)
                         print(f"[AI] {model_name} | {in_t}+{out_t} token | ${cost:.6f}")
                         return {"success": True, "text": text, "model": model_name,
@@ -368,7 +371,7 @@ def try_groq(prompt):
             r = requests.post(
                 "https://api.groq.com/openai/v1/chat/completions",
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                json={"model": "meta-llama/llama-4-scout-17b-16e-instruct",
+                json={"model": "openai/gpt-oss-120b", "reasoning_effort": "low",
                       "messages": [{"role": "user", "content": prompt}],
                       "temperature": 0.2, "response_format": {"type": "json_object"}},
                 timeout=60
@@ -378,9 +381,9 @@ def try_groq(prompt):
                 text = res["choices"][0]["message"]["content"].strip()
                 in_t  = res.get("usage", {}).get("prompt_tokens",     0)
                 out_t = res.get("usage", {}).get("completion_tokens", 0)
-                cost  = calc_cost("Groq Llama-4 Scout", in_t, out_t)
+                cost  = calc_cost("Groq GPT-OSS 120B", in_t, out_t)
                 print(f"[AI] Groq | {in_t}+{out_t} token | ${cost:.6f}")
-                return {"success": True, "text": text, "model": "Groq Llama-4 Scout",
+                return {"success": True, "text": text, "model": "Groq GPT-OSS 120B",
                         "in_tokens": in_t, "out_tokens": out_t, "cost": cost}
         except Exception as e:
             print(f"[GROQ] key#{i}: {e}")
