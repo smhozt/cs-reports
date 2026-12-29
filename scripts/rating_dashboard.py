@@ -130,6 +130,13 @@ def ensure_sheet(svc, sheet_name, index=None):
     ).execute()
     return resp["replies"][0]["addSheet"]["properties"]["sheetId"]
 
+def get_sheet_index(svc, sheet_name):
+    meta = svc.spreadsheets().get(spreadsheetId=SPREADSHEET_ID).execute()
+    for s in meta.get("sheets", []):
+        if s["properties"]["title"] == sheet_name:
+            return s["properties"].get("index", 0)
+    return 0
+
 def delete_sheet_if_exists(svc, sheet_name):
     sid = get_sheet_id(svc, sheet_name)
     if sid is None:
@@ -359,98 +366,118 @@ def user_table_fmt_reqs(sid, header_row, col_row, data_start, user_rows):
     return reqs
 
 # ── COMM100 FETCH ─────────────────────────────────────────────
+# Comm100 chats:search istekteki tarih aralığını dikkate almıyor: en yeni chatten geriye doğru sayfalıyor.
+# Eskiden 40 sayfada (20.000 chat) kesildiği için yoğun günler eksik sayılıyordu. Artık istenen en eski
+# günün başlangıcı geçilene kadar tek geçişte sayfalanır, chatler Sofya gününe göre ayrılır.
+# Tam okunamazsa hata verir, hiçbir şey yazılmaz.
+SEARCH_BASE = (
+    f"https://dash15.lively-chat.com/api/LiveChat/chats:search"
+    f"?siteId={SITE_ID}"
+    f"&include=chatWrapupCategory&include=postChatSurvey&include=chatAgent"
+    f"&include=chatFieldResult&include=campaign"
+    f"&sortBy=startTime&sortOrder=desc"
+)
+MAX_PAGES  = 1500          # güvenlik tavanı (750.000 chat)
+_DAY_CACHE = {}            # gün → chat listesi
+_PLAN      = set()         # ilk istekte tek geçişte çekilecek günler
+
+def _start_dt(c):
+    import pytz
+    s = c.get("startTime") or c.get("start_time") or ""
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except Exception:
+        return None
+    return dt if dt.tzinfo else pytz.utc.localize(dt)
+
+def _slim(c):
+    """Düşük puanlı chat aynen kalır; diğerlerinden sadece sayım alanları tutulur (bellek)."""
+    if get_grade(c) in (1, 2):
+        return c
+    keys = ("id", "chatId", "startTime", "start_time", "visitorId", "preChatName", "name",
+            "visitorName", "visitor_name", "campaignId", "chatAgents", "agentName", "agent_name")
+    out = {k: c[k] for k in keys if c.get(k) is not None}
+    camp = c.get("campaign")
+    if camp:
+        out["campaign"] = {"id": camp.get("id"), "name": camp.get("name")}
+    return out
+
+def prefetch(days):
+    import pytz
+    want = sorted(set(days) - set(_DAY_CACHE))
+    if not want:
+        return
+    tz = pytz.timezone("Europe/Sofia")
+    lo = tz.localize(datetime.strptime(want[0], "%Y-%m-%d"))
+    # aralık bir gün geniş gönderilir: Comm100 aralığı ileride uygulamaya başlarsa da günün öncesi görülsün
+    before = (datetime.strptime(want[0], "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+    body = {"startTime": sofia_to_utc_range(before)[0], "endTime": sofia_to_utc_range(want[-1])[1]}
+    auth = comm100_auth()
+    buckets = {d: [] for d in want}
+    seen, page, oldest = set(), 1, None
+    print(f"[FETCH] {want[0]} .. {want[-1]} (en yeniden geriye) ...")
+    while page <= MAX_PAGES:
+        url = f"{SEARCH_BASE}&pageIndex={page}&pageSize=500"
+        chats, last = None, None
+        for attempt in range(5):
+            try:
+                r = requests.post(url, headers={"Authorization": auth, "Content-Type": "application/json"},
+                                  json=body, timeout=90)
+                if r.status_code == 200:
+                    chats = r.json().get("list", [])
+                    break
+                last = f"HTTP {r.status_code}: {r.text[:200]}"
+            except Exception as e:
+                last = type(e).__name__
+            time.sleep([5, 15, 30, 60, 60][attempt])   # Comm100 derin sayfalarda geçici 500 verebiliyor
+        if chats is None:
+            raise RuntimeError(f"fetch sayfa {page}: {last}")
+        times = [t for t in (_start_dt(c) for c in chats) if t]
+        if page == 1 and len(times) > 1 and times[0] < times[-1]:
+            raise RuntimeError("Comm100 sıralaması değişmiş (eskiden yeniye geliyor), veri yazılmadı")
+        new = 0
+        for c in chats:
+            cid = str(c.get("id") or c.get("chatId") or "")
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            new += 1
+            t = _start_dt(c)
+            if t:
+                d = t.astimezone(tz).strftime("%Y-%m-%d")
+                if d in buckets:
+                    buckets[d].append(_slim(c))
+        if times:
+            oldest = min(times) if oldest is None else min(oldest, min(times))
+        if page % 20 == 0 and oldest:
+            print(f"[API] sayfa {page}: {oldest.astimezone(tz):%d.%m %H:%M} tarihine inildi")
+        if new == 0 or len(chats) < 500 or (times and max(times) < lo):
+            break
+        page += 1
+        time.sleep(0.2)
+    if oldest is None or oldest >= lo:
+        reached = f"{oldest.astimezone(tz):%d.%m %H:%M}" if oldest else "-"
+        raise RuntimeError(f"{want[0]} başına kadar inilemedi (sayfa {page}, en eski {reached}), veri yazılmadı")
+    empty = [d for d in want if not buckets[d]]
+    if empty:
+        raise RuntimeError(f"0 chat dönen gün: {', '.join(empty)} (mevcut veri silinmesin diye durduruldu)")
+    _DAY_CACHE.update(buckets)
+    print(f"[FETCH] {page} sayfa okundu: " + " · ".join(f"{d[5:]}={len(buckets[d])}" for d in want))
+
+def _day_chats(date_str):
+    if date_str not in _DAY_CACHE:
+        prefetch(_PLAN | {date_str})
+    return sorted(_DAY_CACHE[date_str], key=lambda c: c.get("startTime") or "")
+
 def fetch_low_rating_chats(date_str):
-    """Rating 1 ve 2 olan chatleri çek."""
-    start_time, end_time = sofia_to_utc_range(date_str)
-    auth   = comm100_auth()
-    result = []
-    seen   = set()
-    page   = 1
-    base   = (
-        f"https://dash15.lively-chat.com/api/LiveChat/chats:search"
-        f"?siteId={SITE_ID}"
-        f"&include=chatWrapupCategory&include=postChatSurvey&include=chatAgent"
-        f"&include=chatFieldResult&include=campaign"
-        f"&sortBy=startTime&sortOrder=asc"
-    )
-    print(f"[FETCH] {date_str} fetching low rating chats...")
-    while page <= 40:
-        url = f"{base}&pageIndex={page}&pageSize=500"
-        try:
-            r = requests.post(
-                url,
-                headers={"Authorization": auth, "Content-Type": "application/json"},
-                json={"startTime": start_time, "endTime": end_time},
-                timeout=90,
-            )
-            if r.status_code != 200:
-                raise RuntimeError(f"HTTP {r.status_code} sayfa {page}: {r.text[:200]}")
-            chats = r.json().get("list", [])
-            if not chats:
-                break
-            for c in chats:
-                cid = str(c.get("id") or c.get("chatId") or "")
-                if cid and cid not in seen:
-                    seen.add(cid)
-                    result.append(c)
-            if len(chats) < 500:
-                break
-            page += 1
-            time.sleep(0.2)
-        except Exception as e:
-            raise RuntimeError(f"fetch_low_rating sayfa {page}: {e}") from e
-
-    # Filtrele: sadece rating 1 & 2, Sofia tarih aralığında
-    filtered = []
-    for c in result:
-        if not in_sofia_range(c.get("startTime") or c.get("start_time"), date_str):
-            continue
-        s = c.get("postChatSurvey") or {}
-        g = s.get("ratingGrade")
-        if g is not None and int(g) in (1, 2):
-            filtered.append(c)
-
+    """Rating 1 ve 2 olan chatleri döndür."""
+    filtered = [c for c in _day_chats(date_str) if get_grade(c) in (1, 2)]
     print(f"[FETCH] {date_str}: {len(filtered)} low rating chat")
     return filtered
 
 def fetch_all_chats_count(date_str):
-    """Toplam chat sayısını çek (agent bazlı hesap için)."""
-    start_time, end_time = sofia_to_utc_range(date_str)
-    auth   = comm100_auth()
-    result = []
-    seen   = set()
-    page   = 1
-    base   = (
-        f"https://dash15.lively-chat.com/api/LiveChat/chats:search"
-        f"?siteId={SITE_ID}&include=chatAgent"
-        f"&sortBy=startTime&sortOrder=asc"
-    )
-    while page <= 40:
-        url = f"{base}&pageIndex={page}&pageSize=500"
-        try:
-            r = requests.post(
-                url,
-                headers={"Authorization": auth, "Content-Type": "application/json"},
-                json={"startTime": start_time, "endTime": end_time},
-                timeout=90,
-            )
-            if r.status_code != 200:
-                break
-            chats = r.json().get("list", [])
-            if not chats:
-                break
-            for c in chats:
-                cid = str(c.get("id") or c.get("chatId") or "")
-                if cid and cid not in seen:
-                    seen.add(cid)
-                    if in_sofia_range(c.get("startTime") or c.get("start_time"), date_str):
-                        result.append(c)
-            if len(chats) < 500:
-                break
-            page += 1
-            time.sleep(0.2)
-        except Exception:
-            break
+    """Günün tüm chatleri (agent / kullanıcı bazlı toplam için)."""
+    result = _day_chats(date_str)
     print(f"[FETCH] {date_str}: {len(result)} toplam chat")
     return result
 
@@ -801,8 +828,9 @@ def write_daily_sheet(svc, date_str, tag_rows, agent_rows, user_rows, total_low,
     sname = sheet_name_for(date_str)
     print(f"[SHEET] {sname} writing...")
 
+    index = get_sheet_index(svc, sname)   # yeni gün en başa, yeniden yazılan gün eski yerine
     delete_sheet_if_exists(svc, sname)
-    sid = ensure_sheet(svc, sname, index=0)
+    sid = ensure_sheet(svc, sname, index=index)
 
     # ── Veri ──
     col_w = [220, 160, 110, 100, 110, 160, 100, 100, 100, USER_TAGS_COL_PX]
@@ -1289,28 +1317,56 @@ def send_error_email(date_str, error_msg, tb_str):
         print(f"[EMAIL] Could not send: {e}")
 
 # ── MAIN ─────────────────────────────────────────────────────
+def date_range(a, b):
+    d0 = datetime.strptime(a, "%Y-%m-%d")
+    d1 = datetime.strptime(b, "%Y-%m-%d")
+    return [(d0 + timedelta(days=i)).strftime("%Y-%m-%d") for i in range((d1 - d0).days + 1)]
+
+def parse_args(args, yesterday):
+    """'daily' | 'weekly' | 'YYYY-MM-DD' | 'YYYY-MM-DD YYYY-MM-DD' → (mode, günlük sekmesi yazılacak günler)"""
+    args = [a for x in args for a in x.split()]
+    if not args or args == ["daily"]:
+        return "daily", [yesterday]
+    if args == ["weekly"]:
+        return "weekly", [yesterday]
+    if len(args) <= 2:
+        for a in args:
+            datetime.strptime(a, "%Y-%m-%d")     # hatalı yazım → ValueError
+        days = date_range(args[0], args[-1])
+        if days and days[-1] <= yesterday:
+            return "daily", days
+    raise ValueError(f"Geçersiz mode/tarih: {' '.join(args)} (daily, weekly, 2026-12-23 veya 2026-12-23 2026-12-25)")
+
 def main():
     t0       = time.time()
     date_str = sofia_yesterday()
-    mode     = sys.argv[1] if len(sys.argv) > 1 else "daily"
-    print(f"\n{'='*55}\nRATING DASHBOARD — {date_str} | mode={mode}\n{'='*55}\n")
 
     try:
+        mode, days = parse_args(sys.argv[1:], date_str)
+        print(f"\n{'='*55}\nRATING DASHBOARD — {days[0]} .. {days[-1]} | mode={mode}\n{'='*55}\n")
+
+        # Gereken tüm günler tek geçişte çekilsin
+        _PLAN.update(days)
+        if mode == "weekly":
+            for n in (0, 1):
+                _PLAN.update(date_range(*week_range_back(n)))
+
         svc = sheets_service()
 
         # ── Günlük ──
-        low_chats = attach_user_codes(fetch_low_rating_chats(date_str))
-        all_chats = fetch_all_chats_count(date_str)
-        tag_rows, agent_rows, user_rows, total_low, total_all = build_pivots(low_chats, all_chats)
+        for date_str in days:
+            low_chats = attach_user_codes(fetch_low_rating_chats(date_str))
+            all_chats = fetch_all_chats_count(date_str)
+            tag_rows, agent_rows, user_rows, total_low, total_all = build_pivots(low_chats, all_chats)
 
-        if total_low > 0:
-            write_daily_sheet(svc, date_str, tag_rows, agent_rows, user_rows, total_low, total_all)
-        else:
-            print(f"[MAIN] No low ratings for {date_str}, sheet skipped.")
+            if total_low > 0:
+                write_daily_sheet(svc, date_str, tag_rows, agent_rows, user_rows, total_low, total_all)
+            else:
+                print(f"[MAIN] No low ratings for {date_str}, sheet skipped.")
 
         # ── Haftalık — sadece elle (mode=weekly) ──
-        # Otomatik Pazartesi tetiklemesi kapatıldı: 15 günlük çekim 45 dk
-        # workflow sınırını aşıyor. Scheduled çalıştırma sadece günlük yazar.
+        # Otomatik Pazartesi tetiklemesi kapalı (uzun sürüyor, workflow sınırı 45 dk).
+        # Scheduled çalıştırma sadece günlük yazar.
         if mode == "weekly":
             print("[MAIN] mode=weekly — generating weekly report...")
             start_str, end_str = week_range_back(0)
@@ -1323,24 +1379,15 @@ def main():
             end = datetime.strptime(end_str,   "%Y-%m-%d")
             while cur <= end:
                 ds = cur.strftime("%Y-%m-%d")
-                try:
-                    lc = attach_user_codes(fetch_low_rating_chats(ds))
-                    ac = fetch_all_chats_count(ds)
-                    tr, ar, ur, tl, ta = build_pivots(lc, ac)
-                    week_data.append({
-                        "date": ds, "low_chats": lc, "all_count": ac,
-                        "tag_rows": tr, "agent_rows": ar, "user_rows": ur,
-                        "total_low": tl, "total_all": ta,
-                    })
-                except Exception as e:
-                    print(f"[WEEKLY] {ds} skipped: {e}")
-                    week_data.append({
-                        "date": ds, "low_chats": [], "all_count": [],
-                        "tag_rows": [], "agent_rows": [], "user_rows": [],
-                        "total_low": 0, "total_all": 0,
-                    })
+                lc = attach_user_codes(fetch_low_rating_chats(ds))
+                ac = fetch_all_chats_count(ds)
+                tr, ar, ur, tl, ta = build_pivots(lc, ac)
+                week_data.append({
+                    "date": ds, "low_chats": lc, "all_count": ac,
+                    "tag_rows": tr, "agent_rows": ar, "user_rows": ur,
+                    "total_low": tl, "total_all": ta,
+                })
                 cur += timedelta(days=1)
-                time.sleep(0.5)
 
             # Önceki hafta toplam low sayısı (trend için)
             prev_start, prev_end = week_range_back(1)
@@ -1349,19 +1396,14 @@ def main():
             pend = datetime.strptime(prev_end, "%Y-%m-%d")
             while cur <= pend:
                 ds = cur.strftime("%Y-%m-%d")
-                try:
-                    lc = fetch_low_rating_chats(ds)
-                    ac = fetch_all_chats_count(ds)
-                    tr, ar, ur, tl, ta = build_pivots(lc, ac)
-                    prev_week_data.append({
-                        "date": ds, "total_low": tl, "total_all": ta,
-                        "tag_rows": tr, "agent_rows": ar, "user_rows": ur,
-                    })
-                except Exception:
-                    prev_week_data.append({"date": ds, "total_low": 0, "total_all": 0,
-                                           "tag_rows": [], "agent_rows": [], "user_rows": []})
+                lc = fetch_low_rating_chats(ds)
+                ac = fetch_all_chats_count(ds)
+                tr, ar, ur, tl, ta = build_pivots(lc, ac)
+                prev_week_data.append({
+                    "date": ds, "total_low": tl, "total_all": ta,
+                    "tag_rows": tr, "agent_rows": ar, "user_rows": ur,
+                })
                 cur += timedelta(days=1)
-                time.sleep(0.3)
 
             write_weekly_sheet(svc, week_data, start_str, end_str, prev_week_data)
 
