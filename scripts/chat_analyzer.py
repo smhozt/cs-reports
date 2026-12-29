@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # ============================================================
-# COMM100 CHAT ANALYZER — v7
+# COMM100 CHAT ANALYZER — v8
+# v8: 40 sayfa sınırı kaldırıldı, eksik veriyle rapor gitmez, tarih parametresi,
+#     kapanan Groq modeli openai/gpt-oss-120b ile değiştirildi
 # v7: güncel fiyat tablosu + merkezi maliyet hesabı (calc_cost),
 #     Gemini thinking token'ları output'a dahil, footer "Developed by Erhan Smith"
 # v6: parse_json hata loglama + Claude JSON prefill + Groq boş
@@ -58,7 +60,7 @@ AI_PRICES = {
     "Gemini 2.5 Flash":   {"in": 0.30, "out": 2.50},
     "Gemini 3.6 Flash":   {"in": 0.75, "out": 3.75},
     "Claude Haiku 4.5":   {"in": 1.00, "out": 5.00},
-    "Groq Llama-4 Scout": {"in": 0.11, "out": 0.34},
+    "Groq GPT-OSS 120B":  {"in": 0.33, "out": 0.71},
 }
 
 def calc_cost(model_name, in_t, out_t):
@@ -103,95 +105,92 @@ def in_sofia_range(ts_str, date_str):
         return True
 
 # ── COMM100 FETCH ─────────────────────────────────────────────
+# Comm100 chats:search istekteki tarih aralığını dikkate almıyor: en yeni chatten geriye doğru sayfalıyor.
+# Eski sayfa sınırı yoğun günlerde raporu sessizce eksik bırakıyordu. Artık hedef günün başlangıcı
+# geçilene kadar sayfalanır; tam okunamazsa hata verir, eksik rapor GİTMEZ.
+MAX_PAGES = 1500   # güvenlik tavanı (750.000 chat)
+
+def _start_dt(c):
+    s = str(c.get("startTime") or c.get("start_time") or "")
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        import pytz
+        dt = pytz.utc.localize(dt)
+    return dt
+
 def fetch_cs_chats(date_str):
-    """
-    desc sırayla çek (en yeni önce).
-    Bugün (sonra) → dün (hedef) → önceki günler (önce/dur).
-    """
     import pytz
+    tz = pytz.timezone("Europe/Sofia")
+    lo = tz.localize(datetime.strptime(date_str, "%Y-%m-%d"))
     start_time, end_time = sofia_to_utc_range(date_str)
-    auth     = get_auth()
-    result   = []
-    seen_ids = set()
-    page     = 1
-    sofia_tz = pytz.timezone("Europe/Sofia")
+    auth = get_auth()
+    result, seen, oldest, day_total = [], set(), None, 0
+    print(f"[FETCH] CS chatleri çekiliyor: {date_str} (en yeniden geriye)")
 
-    print(f"[FETCH] CS chatleri çekiliyor: {date_str}")
-
-    while page <= 40:
+    for page in range(1, MAX_PAGES + 1):
         url = (
             f"https://dash15.lively-chat.com/api/LiveChat/chats:search"
-            f"?siteId={SITE_ID}"
-            f"&pageIndex={page}&pageSize=500"
+            f"?siteId={SITE_ID}&pageIndex={page}&pageSize=500"
             f"&include=chatAgent&include=chatWrapup&include=postChatSurvey"
             f"&sortBy=startTime&sortOrder=desc"
             f"&departmentId={CS_DEPT_ID}"
         )
-        try:
-            r = requests.post(
-                url,
-                headers={"Authorization": auth, "Content-Type": "application/json"},
-                json={"startTime": start_time, "endTime": end_time},
-                timeout=90,
-            )
-            if r.status_code != 200:
-                print(f"[FETCH] HTTP {r.status_code} sayfa {page}: {r.text[:200]}")
-                break
+        chats, last = None, None
+        for attempt, wait in enumerate((5, 15, 30, 60, 60), 1):
+            try:
+                r = requests.post(
+                    url,
+                    headers={"Authorization": auth, "Content-Type": "application/json"},
+                    json={"startTime": start_time, "endTime": end_time},
+                    timeout=90,
+                )
+                if r.status_code == 200:
+                    chats = r.json().get("list", [])
+                    break
+                last = f"HTTP {r.status_code}: {r.text[:200]}"
+            except Exception as e:
+                last = str(e)
+            print(f"[FETCH] Sayfa {page} deneme {attempt}/5: {last}")
+            if attempt < 5:
+                time.sleep(wait)
+        if chats is None:
+            raise RuntimeError(f"Comm100 sayfa {page} alınamadı ({last}), rapor gönderilmedi")
 
-            chats = r.json().get("list", [])
-            if not chats:
-                break
+        times = [t for t in (_start_dt(c) for c in chats) if t]
+        if page == 1 and len(times) > 1 and times[0] < times[-1]:
+            raise RuntimeError("Comm100 sıralaması değişmiş (eskiden yeniye geliyor), rapor gönderilmedi")
 
-            page_in     = 0  # hedef tarih
-            page_after  = 0  # hedef tarihten SONRA (henüz gelmedik)
-            page_before = 0  # hedef tarihten ÖNCE (geçtik, dur)
+        new = 0
+        for c in chats:
+            cid = str(c.get("id") or c.get("chatId") or "")
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            new += 1
+            t = _start_dt(c)
+            if t and t.astimezone(tz).strftime("%Y-%m-%d") == date_str:
+                day_total += 1
+                result.append(c)
 
-            for c in chats:
-                cid = str(c.get("id") or c.get("chatId") or "")
-                ts  = c.get("startTime") or c.get("start_time") or ""
+        if times:
+            oldest = min(times) if oldest is None else min(oldest, min(times))
+        if page % 10 == 0 or page == 1:
+            print(f"[FETCH] Sayfa {page}: hedef günde {len(result)} CS chat")
 
-                sofia_date = None
-                if ts:
-                    try:
-                        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                        sofia_date = dt.astimezone(sofia_tz).strftime("%Y-%m-%d")
-                    except Exception:
-                        pass
-
-                if sofia_date == date_str:
-                    page_in += 1
-                elif sofia_date and sofia_date > date_str:
-                    page_after += 1
-                elif sofia_date and sofia_date < date_str:
-                    page_before += 1
-
-                if cid and cid not in seen_ids:
-                    seen_ids.add(cid)
-                    if not sofia_date or sofia_date == date_str:
-                        result.append(c)
-
-            print(f"[FETCH] Sayfa {page}: {len(chats)} chat | "
-                  f"hedef:{page_in} sonra:{page_after} once:{page_before} ({len(result)} toplam)")
-
-            # desc sıralamada:
-            # sonra>0 ve hedef=0 → henüz dünün chatlerine gelmedik, devam
-            # hedef>0            → dünün chatlerini buluyoruz, devam
-            # once>0 ve hedef=0 → dünü geçtik, dur
-            if page_before > 0 and page_in == 0:
-                print("[FETCH] Hedef tarih geçildi, durduruluyor.")
-                break
-
-            if len(chats) < 500:
-                break
-
-            page += 1
-            time.sleep(0.3)
-
-        except Exception as e:
-            print(f"[FETCH] Hata sayfa {page}: {e}")
+        # Comm100 son sayfadan sonra da dolu (tekrarlı) sayfa döndürebiliyor: yeni chat yoksa bitti
+        if new == 0 or len(chats) < 500 or (times and max(times) < lo):
             break
+        time.sleep(0.3)
 
-    print(f"[FETCH] Toplam {len(result)} CS chat çekildi")
+    if oldest is None or oldest >= lo:
+        reached = f"{oldest.astimezone(tz):%d.%m %H:%M}" if oldest else "-"
+        raise RuntimeError(f"{date_str} başına kadar inilemedi (sayfa {page}, en eski {reached}), rapor gönderilmedi")
+    if not day_total:
+        raise RuntimeError(f"{date_str} için 0 chat döndü, rapor gönderilmedi")
+    print(f"[FETCH] Toplam {len(result)} CS chat ({page} sayfa)")
     return result
 
 # ── MESAJ FETCH ──────────────────────────────────────────────
@@ -539,7 +538,8 @@ def try_groq(prompt):
             r = requests.post(
                 "https://api.groq.com/openai/v1/chat/completions",
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                json={"model":           "meta-llama/llama-4-scout-17b-16e-instruct",
+                json={"model":           "openai/gpt-oss-120b",
+                      "reasoning_effort": "low",
                       "messages":        [{"role": "user", "content": prompt}],
                       "max_tokens":      8000,
                       "temperature":     0.2,
@@ -551,9 +551,9 @@ def try_groq(prompt):
                 text  = res["choices"][0]["message"]["content"].strip()
                 in_t  = res.get("usage", {}).get("prompt_tokens", 0)
                 out_t = res.get("usage", {}).get("completion_tokens", 0)
-                cost  = calc_cost("Groq Llama-4 Scout", in_t, out_t)
+                cost  = calc_cost("Groq GPT-OSS 120B", in_t, out_t)
                 print(f"[AI] Groq — {in_t}+{out_t} token | ${cost:.6f}")
-                return {"success": True, "text": text, "model": "Groq Llama-4 Scout",
+                return {"success": True, "text": text, "model": "Groq GPT-OSS 120B",
                         "in_tokens": in_t, "out_tokens": out_t, "cost": cost}
             else:
                 print(f"[GROQ] key#{i} HTTP {r.status_code}: {r.text[:200]}")
@@ -1080,7 +1080,8 @@ def send_email(html, date_str, stats, complaint_chats=None, ai_data=None):
 
 # ── MAIN ──────────────────────────────────────────────────────
 def main():
-    date_str = get_yesterday_sofia()
+    arg = sys.argv[1].strip() if len(sys.argv) > 1 else ""
+    date_str = arg or get_yesterday_sofia()
     print(f"\n{'='*55}\nCS CHAT ANALYZER — {date_str}\n{'='*55}\n")
 
     chats = fetch_cs_chats(date_str)
