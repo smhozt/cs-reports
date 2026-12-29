@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ============================================================
-# VIP QA & AI REPORT — GitHub Actions Port (v3)
+# VIP QA & AI REPORT — GitHub Actions Port (v4)
 # GAS "VIP QA Report V70" scriptinin Python/Actions karşılığı.
 #
 # v3 (V70 ile eşitlendi):
@@ -8,6 +8,9 @@
 #     kotası artık sadece gerçek agent chat'lerine harcanır.
 #   - Botta düşük puan (<=2) veren VIP üyeler mailde ayrı tablo olarak listelenir.
 #   - Mail konusuna " | Bot düşük puan: N" eklenir, AI_LOGS'a 10. kolon "Bot Düşük Puan".
+#
+# v4: 20 sayfa sınırı kaldırıldı, eksik veriyle rapor gitmez, kapanan AI modelleri
+#     değiştirildi, maliyet güncel fiyatlarla hesaplanıyor.
 #
 # Neden taşındı:
 #   Apps Script'in 6 dakikalık sert zaman aşımı limiti try/catch ile
@@ -108,50 +111,91 @@ def get_auth():
     return "Basic " + base64.b64encode(f"{CFG_EMAIL}:{API_KEY}".encode()).decode()
 
 # ── COMM100 FETCH — VIP chatleri ──────────────────────────────
+# Comm100 chats:search istekteki tarih aralığını dikkate almıyor: en yeni chatten geriye doğru sayfalıyor.
+# Eski sayfa sınırı yoğun günlerde raporu sessizce eksik bırakıyordu. Artık hedef günün başlangıcı
+# geçilene kadar sayfalanır; tam okunamazsa hata verir, eksik rapor GİTMEZ.
+MAX_PAGES = 1500   # güvenlik tavanı (750.000 chat)
+
+def _start_dt(c):
+    s = str(c.get("startTime") or c.get("start_time") or "")
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        import pytz
+        dt = pytz.utc.localize(dt)
+    return dt
+
 def fetch_vip_chats(date_str):
-    """
-    Orijinal GAS scripti gibi departmentId'yi query param olarak GÖNDERMİYORUZ —
-    tüm chatleri çekip client-side'da departmentId == VIP_DEPT_ID filtreliyoruz.
-    (commqa.py server-side &departmentId= kullanıyor; bu script proven-working
-    orijinal davranışı koruyor, riski minimize etmek için.)
-    """
+    import pytz
+    tz = pytz.timezone("Europe/Sofia")
+    lo = tz.localize(datetime.strptime(date_str, "%Y-%m-%d"))
     start_time, end_time = sofia_to_utc_range(date_str)
-    auth   = get_auth()
-    result = []
-    seen   = set()
-    page   = 1
-    print(f"[FETCH] VIP chatleri çekiliyor: {date_str}")
-    while page <= 20:
+    auth = get_auth()
+    result, seen, oldest, day_total = [], set(), None, 0
+    print(f"[FETCH] VIP chatleri çekiliyor: {date_str} (en yeniden geriye)")
+
+    for page in range(1, MAX_PAGES + 1):
         url = (
             f"https://dash15.lively-chat.com/api/LiveChat/chats:search"
             f"?siteId={SITE_ID}&pageIndex={page}&pageSize=500"
             f"&include=chatAgent&include=chatWrapup&include=postChatSurvey&include=visitor"
         )
-        r = requests.post(
-            url,
-            headers={"Authorization": auth, "Content-Type": "application/json"},
-            json={"startTime": start_time, "endTime": end_time},
-            timeout=90,
-        )
-        if r.status_code != 200:
-            print(f"[FETCH] HTTP {r.status_code} sayfa {page}: {r.text[:200]}")
-            break
-        chats = r.json().get("list", [])
-        if not chats:
-            break
+        chats, last = None, None
+        for attempt, wait in enumerate((5, 15, 30, 60, 60), 1):
+            try:
+                r = requests.post(
+                    url,
+                    headers={"Authorization": auth, "Content-Type": "application/json"},
+                    json={"startTime": start_time, "endTime": end_time},
+                    timeout=90,
+                )
+                if r.status_code == 200:
+                    chats = r.json().get("list", [])
+                    break
+                last = f"HTTP {r.status_code}: {r.text[:200]}"
+            except Exception as e:
+                last = str(e)
+            print(f"[FETCH] Sayfa {page} deneme {attempt}/5: {last}")
+            if attempt < 5:
+                time.sleep(wait)
+        if chats is None:
+            raise RuntimeError(f"Comm100 sayfa {page} alınamadı ({last}), rapor gönderilmedi")
+
+        times = [t for t in (_start_dt(c) for c in chats) if t]
+        if page == 1 and len(times) > 1 and times[0] < times[-1]:
+            raise RuntimeError("Comm100 sıralaması değişmiş (eskiden yeniye geliyor), rapor gönderilmedi")
+
+        new = 0
         for c in chats:
             cid = str(c.get("id") or c.get("chatId") or "")
             if not cid or cid in seen:
                 continue
             seen.add(cid)
-            if c.get("departmentId") == VIP_DEPT_ID and in_sofia_range(c.get("startTime"), date_str):
-                result.append(c)
-        print(f"[FETCH] Sayfa {page}: {len(chats)} chat tarandı ({len(result)} VIP eşleşti)")
-        if len(chats) < 500:
+            new += 1
+            t = _start_dt(c)
+            if t and t.astimezone(tz).strftime("%Y-%m-%d") == date_str:
+                day_total += 1
+                if c.get("departmentId") == VIP_DEPT_ID:
+                    result.append(c)
+
+        if times:
+            oldest = min(times) if oldest is None else min(oldest, min(times))
+        if page % 10 == 0 or page == 1:
+            print(f"[FETCH] Sayfa {page}: hedef günde {len(result)} VIP chat")
+
+        # Comm100 son sayfadan sonra da dolu (tekrarlı) sayfa döndürebiliyor: yeni chat yoksa bitti
+        if new == 0 or len(chats) < 500 or (times and max(times) < lo):
             break
-        page += 1
-        time.sleep(0.2)
-    print(f"[FETCH] Toplam {len(result)} VIP chat")
+        time.sleep(0.3)
+
+    if oldest is None or oldest >= lo:
+        reached = f"{oldest.astimezone(tz):%d.%m %H:%M}" if oldest else "-"
+        raise RuntimeError(f"{date_str} başına kadar inilemedi (sayfa {page}, en eski {reached}), rapor gönderilmedi")
+    if not day_total:
+        raise RuntimeError(f"{date_str} için 0 chat döndü, rapor gönderilmedi")
+    print(f"[FETCH] Toplam {len(result)} VIP chat ({page} sayfa)")
     return result
 
 # ── FIELD HELPERS ─────────────────────────────────────────────
@@ -349,10 +393,27 @@ def build_prompt(transcript, rating, agent_name):
         "Yukarıdaki KRİTİK koşullarından biri geçerliyse cevabının EN BAŞINA tam olarak [KRİTİK] kelimesini ekle.]"
     )
 
+# ── FİYATLAR (USD / 1M token) ────────────────────────────────
+AI_PRICES = {
+    "Gemini 2.5 Flash":  {"in": 0.30, "out": 2.50},
+    "Gemini 3.6 Flash":  {"in": 0.75, "out": 3.75},
+    "Claude Haiku 4.5":  {"in": 1.00, "out": 5.00},
+    "Groq GPT-OSS 120B": {"in": 0.33, "out": 0.71},
+}
+
+def calc_cost(model_name, in_t, out_t):
+    p = AI_PRICES.get(model_name)
+    if not p:
+        return 0.0
+    in_p, out_p = p["in"], p["out"]
+    if model_name == "Gemini 3.6 Flash" and datetime.utcnow() >= datetime(2027, 1, 1):
+        in_p, out_p = 1.50, 7.50
+    return (in_t * in_p + out_t * out_p) / 1_000_000
+
 # ── AI FALLBACK: Gemini → Claude → Groq ───────────────────────
 def try_gemini(prompt):
     global gemini_key_index
-    models = ["gemini-2.5-flash", "gemini-2.0-flash"]
+    models = ["gemini-2.5-flash", "gemini-3.6-flash"]
     for ki in range(len(GEMINI_KEYS)):
         key = GEMINI_KEYS[(gemini_key_index + ki) % len(GEMINI_KEYS)]
         for model in models:
@@ -380,9 +441,10 @@ def try_gemini(prompt):
                         text = cands[0]["content"]["parts"][0]["text"].strip()
                         gemini_key_index = (gemini_key_index + ki + 1) % len(GEMINI_KEYS)
                         usage = res.get("usageMetadata", {})
-                        in_t, out_t = usage.get("promptTokenCount", 0), usage.get("candidatesTokenCount", 0)
-                        cost = (in_t * 0.075 / 1_000_000) + (out_t * 0.30 / 1_000_000)
-                        model_name = "Gemini 2.5 Flash" if "2.5" in model else "Gemini 2.0 Flash"
+                        in_t  = usage.get("promptTokenCount", 0)
+                        out_t = usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0)
+                        model_name = "Gemini 2.5 Flash" if "2.5" in model else "Gemini 3.6 Flash"
+                        cost = calc_cost(model_name, in_t, out_t)
                         print(f"[AI] {model_name} — {in_t}+{out_t} token | ${cost:.6f}")
                         return {"success": True, "text": text, "model": model_name,
                                 "in_tokens": in_t, "out_tokens": out_t, "cost": cost}
@@ -408,7 +470,7 @@ def try_claude(prompt):
             res = r.json()
             in_t  = res.get("usage", {}).get("input_tokens", 0)
             out_t = res.get("usage", {}).get("output_tokens", 0)
-            cost  = (in_t * 0.25 / 1_000_000) + (out_t * 1.25 / 1_000_000)
+            cost  = calc_cost("Claude Haiku 4.5", in_t, out_t)
             print(f"[AI] Claude Haiku 4.5 — {in_t}+{out_t} token | ${cost:.6f}")
             return {"success": True, "text": res["content"][0]["text"].strip(), "model": "Claude Haiku 4.5",
                     "in_tokens": in_t, "out_tokens": out_t, "cost": cost}
@@ -423,7 +485,7 @@ def try_groq(prompt):
             r = requests.post(
                 "https://api.groq.com/openai/v1/chat/completions",
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                json={"model": "meta-llama/llama-4-scout-17b-16e-instruct",
+                json={"model": "openai/gpt-oss-120b", "reasoning_effort": "low",
                       "messages": [{"role": "user", "content": prompt}], "temperature": 0.4},
                 timeout=60,
             )
@@ -431,10 +493,10 @@ def try_groq(prompt):
                 res = r.json()
                 in_t  = res.get("usage", {}).get("prompt_tokens", 0)
                 out_t = res.get("usage", {}).get("completion_tokens", 0)
-                cost  = (in_t * 0.59 / 1_000_000) + (out_t * 0.79 / 1_000_000)
-                print(f"[AI] Groq Llama-4 Scout — {in_t}+{out_t} token | ${cost:.6f}")
+                cost  = calc_cost("Groq GPT-OSS 120B", in_t, out_t)
+                print(f"[AI] Groq GPT-OSS 120B — {in_t}+{out_t} token | ${cost:.6f}")
                 return {"success": True, "text": res["choices"][0]["message"]["content"].strip(),
-                        "model": "Groq Llama-4 Scout", "in_tokens": in_t, "out_tokens": out_t, "cost": cost}
+                        "model": "Groq GPT-OSS 120B", "in_tokens": in_t, "out_tokens": out_t, "cost": cost}
             print(f"[GROQ] key#{i} HTTP {r.status_code}: {r.text[:150]}")
         except Exception as e:
             print(f"[GROQ] key#{i}: {e}")
