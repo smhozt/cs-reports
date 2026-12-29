@@ -86,31 +86,29 @@ def get_sheets_service():
 
 def load_rows(date_from, date_to):
     service = get_sheets_service()
-    year = int(date_from[:4])
 
-    # Önce o yılın sheet'ini dene
-    sheet_name = f"{SHEET_PREFIX} {year}"
-    try:
+    # Aralıktaki her yılın sheet'ini oku (ör. 28 Aralık – 3 Ocak haftası iki yıla yayılır)
+    meta = service.spreadsheets().get(spreadsheetId=SPREADSHEET_ID).execute()
+    titles = [s["properties"]["title"] for s in meta.get("sheets", [])]
+    years = range(int(date_from[:4]), int(date_to[:4]) + 1)
+    wanted = [f"{SHEET_PREFIX} {y}" for y in years if f"{SHEET_PREFIX} {y}" in titles]
+
+    if not wanted:
+        # Yılın sheet'i yoksa en yeni CS ALL sheet'ini kullan
+        cs_sheets = sorted((t for t in titles if SHEET_PREFIX in t), reverse=True)
+        if not cs_sheets:
+            print("[SHEETS] CS ALL sheet bulunamadı")
+            return []
+        wanted = cs_sheets[:1]
+
+    values = []
+    for sheet_name in wanted:
         result = service.spreadsheets().values().get(
             spreadsheetId=SPREADSHEET_ID,
             range=f"'{sheet_name}'!A:H"
         ).execute()
-        values = result.get("values", [])
-    except Exception:
-        # Bulamazsa ilk uygun sheet'i dene
-        meta = service.spreadsheets().get(spreadsheetId=SPREADSHEET_ID).execute()
-        sheets = meta.get("sheets", [])
-        cs_sheets = [s["properties"]["title"] for s in sheets
-                     if SHEET_PREFIX in s["properties"]["title"]]
-        if not cs_sheets:
-            print("[SHEETS] CS ALL sheet bulunamadı")
-            return []
-        cs_sheets.sort(reverse=True)
-        result = service.spreadsheets().values().get(
-            spreadsheetId=SPREADSHEET_ID,
-            range=f"'{cs_sheets[0]}'!A:H"
-        ).execute()
-        values = result.get("values", [])
+        values += result.get("values", [])
+    print(f"[SHEETS] Okunan sheet: {', '.join(wanted)}")
 
     rows = []
     for row in values:
