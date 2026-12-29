@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # ============================================================
-# MEMBER TAGS — v1.1 (GitHub Actions)
+# MEMBER TAGS — v1.2 (GitHub Actions)
 # Günlük: dünün chatleri → marka x departman x tag bazında
 #         chat sayısı + TEKİL ÜYE sayısı (Google Sheets)
 # Haftalık özet ve yoğun üye listesi (Risk Level sütunuyla)
@@ -8,6 +8,8 @@
 #
 # v1.1: Comm100 alan adları değişti (~22.12.2026). Risk Level artık
 #       "DG Player Category" alanından okunur, User Code "DG User Code".
+# v1.2: Sheets yazma kotası (429): yazmalar dakikada 50 ile sınırlı,
+#       kota hatasında 65 sn beklenip tekrar denenir.
 #
 # Kullanım:
 #   python member_tags.py                      → dün (Sofia)
@@ -709,14 +711,37 @@ def sheets_service():
     )
     return build("sheets", "v4", credentials=creds, cache_discovery=False)
 
-def _exec(req, tries=5):
+WRITE_LIMIT  = 50     # Sheets sınırı dakikada 60 yazma; altında kalıyoruz
+_WRITE_TIMES = []     # son 60 saniyedeki yazma isteklerinin zamanları
+
+def _throttle(req):
+    """Yazma isteklerini 60 saniyede WRITE_LIMIT ile sınırlar (okumalar etkilenmez)."""
+    if getattr(req, "method", "GET") == "GET":
+        return
+    while True:
+        now = time.time()
+        while _WRITE_TIMES and now - _WRITE_TIMES[0] >= 60:
+            _WRITE_TIMES.pop(0)
+        if len(_WRITE_TIMES) < WRITE_LIMIT:
+            _WRITE_TIMES.append(now)
+            return
+        wait = 60 - (now - _WRITE_TIMES[0]) + 1
+        print(f"[SHEETS] yazma sınırı, {int(wait)} sn bekleniyor ...")
+        time.sleep(wait)
+
+def _exec(req, tries=6):
     last = None
     for i in range(tries):
+        _throttle(req)
         try:
             return req.execute()
         except Exception as e:
             last = e
-            time.sleep(2 ** i)
+            if i == tries - 1:
+                break
+            # 429: kota dakikalık, pencerenin sıfırlanmasını bekle
+            quota = getattr(getattr(e, "resp", None), "status", None) == 429
+            time.sleep(65 if quota else 2 ** i)
     raise last
 
 def get_tab_ids(svc):
