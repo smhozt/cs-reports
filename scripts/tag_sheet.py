@@ -13,13 +13,10 @@
 #                       ay sekmesini şablon alıp kopyalar.
 #   summary YYYY-MM[,..] Biten ayları yıllık özet sekmesine ekler (var olan bloğa dokunmaz;
 #                       SUMMARY_OVERWRITE=1 ile üzerine yazar). fill zaten bunu otomatik yapar.
-#   top10 YYYY-MM[,..]  Mevcut sekmelerin Top 10 bloğunu (ALL: K5, markalar: K7) yeniden yazar.
-#                       Tag toplamları sekmeden okunur, yüzde paydası API'den çekilir.
+#   top10 YYYY-MM[,..]  Mevcut sekmelerin Top 10 bloğunu doğru satıra (ALL: K5, markalar: K7)
+#                       yeniden yazar. API çağrısı yapmaz; kayma onarımı için.
 #   daily               Dünün ait olduğu ayı (ayın ilk 3 günü ise önceki ayı da)
 #                       yeniden üretir. İdempotent.
-#
-# Top 10 yüzdesi = tag toplamı / agent'ların aldığı chat sayısı ("Chats Received by Agents"
-# = Served - Only Bot). All Brands sekmesinde 3 markanın toplamı, marka sekmesinde o markanın sayısı.
 #
 # Sayım Reporting API ile yapılır (rowGroups: campaign x wrap-up option), bu yüzden
 # chat chat taramaya gerek yok; ay başına birkaç istek yeterli.
@@ -211,56 +208,6 @@ def fetch_counts(d_from, d_to, variant):
     time.sleep(0.3)
     return out
 
-# ── AGENT CHAT SAYISI (Top 10 yüzde paydası) ─────────────────
-def agent_chats_payload(d_from, d_to, campaign_ids):
-    """cs_weekly_comparison.py'deki served / botOnly sorgusunun aynısı (departman filtresi yok)."""
-    def cnd(name, field, op, values):
-        return {"name": name, "fieldName": field, "operate": op, "values": values}
-
-    def count(name, field, conds):
-        return {"name": name, "calculationType": "count", "valueType": "int", "fieldName": field,
-                "conditionExpression": " & ".join(c["name"] for c in conds),
-                "conditionMatchType": "all", "conditions": conds}
-
-    return {
-        "cubeEntities": [{
-            "name": "Chat",
-            "fields": [
-                count("chats", "Status", [cnd("Status0", "Status", "equals", ["0"]),
-                                          cnd("Duration>0", "Duration", "notEquals", ["0"])]),
-                count("botOnlyChats", "Id", [cnd("Status", "Status", "equals", ["0", "1", "2"]),
-                                             cnd("ChatType", "ChatType", "equals", ["1"])]),
-            ],
-            "filters": [
-                {"fieldName": "RequestedTime", "matchType": "between",
-                 "value": [api_date(d_from), api_date(d_to)]},
-                {"fieldName": "CampaignId", "matchType": "equals", "value": list(campaign_ids)},
-            ],
-        }],
-        "mergeType": "column",
-        "timezone": "FLE Standard Time",
-    }
-
-def fetch_agent_chats(y, m, upto=None):
-    """-> {sekme türü: agent'ların aldığı chat sayısı}. Ayın 1'inden upto'ya (yoksa ay sonuna) kadar."""
-    first = date(y, m, 1)
-    end = upto or date(y, m, calendar.monthrange(y, m)[1])
-    out = {}
-    for brand in BRAND_ORDER:
-        t = post_report(agent_chats_payload(first, end, CAMPAIGNS[brand])).get("total") or {}
-        served = int(t.get("chats") or 0)
-        bot_only = int(t.get("botOnlyChats") or 0)
-        received = served - bot_only
-        print(f"[PAYDA] {TR_MONTHS[m-1]} {y} {brand}: served {served} - only bot {bot_only} = {received}")
-        if received <= 0:
-            # yanlış yüzde yazmaktansa dur
-            raise RuntimeError(f"{brand} {y}-{m:02d}: agent chat sayısı alınamadı ({received}), Top 10 yazılmadı")
-        out[brand] = received
-        time.sleep(0.3)
-    out[ALL_PREFIX] = sum(out[b] for b in BRAND_ORDER)
-    print(f"[PAYDA] {TR_MONTHS[m-1]} {y} toplam (Chats Received by Agents): {out[ALL_PREFIX]}")
-    return out
-
 # ── GOOGLE SHEETS ────────────────────────────────────────────
 _svc = None
 def svc():
@@ -449,23 +396,23 @@ def ensure_tab(kind, y, m, tabs):
     print(f"[FILL] Yeni sekme: {title} (şablon: {tpl[1]})")
     return title, sid, True
 
-def top10_block(y, m, table_by_tag, agent_chats):
-    """% = tag toplamı / agent'ların aldığı chat sayısı. VIP tag'leri listeye alınmaz."""
+def top10_block(y, m, table_by_tag):
     totals = {t: sum(ws) for t, ws in table_by_tag.items() if not t.upper().startswith("VIP")}
+    base = sum(totals.values()) or 1
     top = sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
     rows = [[f"{EN_MON[m-1]} {y} / Top 10 Tags", "Totals", "%"]]
-    rows += [[t, c, c / agent_chats] for t, c in top]
+    rows += [[t, c, c / base] for t, c in top]
     return rows
 
 TOP10_ROW = {ALL_PREFIX: 5, "Betsat": 7, "Superbetin": 7, "Turkbet": 7}
 
-def write_top10(title, sid, kind, y, m, data, agent_chats):
+def write_top10(title, sid, kind, y, m, data):
     """Top 10 bloğunu K:M'e yazar. Şablondaki biçim ALL sekmesinde 5. satırda,
     marka sekmelerinde 7. satırda başlar (logo üstte durur) — o yüzden tür bazlı."""
     row = TOP10_ROW[kind]
     svc().spreadsheets().values().clear(
         spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!K1:M{SHEET_ROWS}", body={}).execute()
-    block = top10_block(y, m, data, agent_chats)
+    block = top10_block(y, m, data)
     svc().spreadsheets().values().update(
         spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!K{row}", valueInputOption="USER_ENTERED",
         body={"values": block}).execute()
@@ -478,13 +425,7 @@ def write_top10(title, sid, kind, y, m, data, agent_chats):
             "fields": "userEnteredFormat.numberFormat"}}]}).execute()
 
 def top10_repair(y, m):
-    """Mevcut sekmelerin tag toplamlarından Top 10 bloğunu yeniden yazar; payda API'den gelir."""
-    yesterday = sofia_today() - timedelta(days=1)
-    if date(y, m, 1) > yesterday:
-        print(f"[TOP10] {y}-{m:02d} henüz başlamadı, atlanıyor")
-        return
-    last = date(y, m, calendar.monthrange(y, m)[1])
-    base = fetch_agent_chats(y, m, min(last, yesterday))
+    """Mevcut sekmelerin kendi verisinden Top 10 bloğunu doğru satıra yeniden yazar (API çağrısı yok)."""
     tabs = list_tabs()
     for kind in TAB_KINDS:
         t = find_tab(tabs, kind, y, m)
@@ -492,7 +433,7 @@ def top10_repair(y, m):
             print(f"[TOP10] sekme yok: {kind} {TR_MONTHS[m-1]} {y}")
             continue
         _, data = read_tab(t[0])
-        write_top10(t[0], t[1], kind, y, m, data, base[kind])
+        write_top10(t[0], t[1], kind, y, m, data)
         print(f"[TOP10] {t[0]}: K{TOP10_ROW[kind]} satırına yazıldı")
         time.sleep(4)
 
@@ -510,7 +451,6 @@ def fill_month(y, m, variant, today=None):
           f"{' (ay devam ediyor)' if upto else ''}")
 
     weeks, table = collect_month(y, m, variant, upto)
-    base = fetch_agent_chats(y, m, upto)   # sekmelere dokunmadan önce: hata olursa hiçbir şey yazılmaz
     tabs = list_tabs()
 
     # Şablon sekmelerdeki tag listesi satır sürekliliği için birleşime katılır
@@ -550,7 +490,7 @@ def fill_month(y, m, variant, today=None):
             spreadsheetId=SPREADSHEET_ID, range=f"'{title}'!A1", valueInputOption="USER_ENTERED",
             body={"values": values}).execute()
 
-        write_top10(title, sid, kind, y, m, data, base[kind])
+        write_top10(title, sid, kind, y, m, data)
         total = sum(sum(ws) for ws in data.values())
         print(f"[FILL] {title}: {len(tags)} tag satırı, toplam {total}")
         time.sleep(4)
@@ -585,6 +525,34 @@ def grid_cols(sid):
             return s["properties"]["gridProperties"].get("columnCount", 26)
     return 26
 
+def ensure_summary_tab(y):
+    """Yıllık özet sekmesi yoksa aç: bir önceki yılın özetini kopyalayıp (biçim korunur) içini boşaltır."""
+    title = f"{ALL_PREFIX} {y}"
+    tabs = list_tabs()
+    for t, sid, _ in tabs:
+        if t.strip() == title:
+            return t, sid
+    older = []
+    for t, sid, _ in tabs:
+        mt = re.match(rf"^{re.escape(ALL_PREFIX)}\s+(\d{{4}})\s*$", t)
+        if mt and int(mt.group(1)) < y:
+            older.append((int(mt.group(1)), t, sid))
+    if older:
+        _, tpl_title, tpl_sid = max(older)
+        req = {"duplicateSheet": {"sourceSheetId": tpl_sid, "newSheetName": title, "insertSheetIndex": 0}}
+    else:
+        tpl_title = "boş"
+        req = {"addSheet": {"properties": {"title": title, "index": 0,
+                                           "gridProperties": {"rowCount": SHEET_ROWS, "columnCount": 36}}}}
+    resp = svc().spreadsheets().batchUpdate(
+        spreadsheetId=SPREADSHEET_ID, body={"requests": [req]}).execute()
+    sid = resp["replies"][0]["duplicateSheet" if older else "addSheet"]["properties"]["sheetId"]
+    if older:
+        svc().spreadsheets().values().clear(
+            spreadsheetId=SPREADSHEET_ID, range=f"'{title}'", body={}).execute()
+    print(f"[ÖZET] Yeni yıl özet sekmesi: {title} (şablon: {tpl_title})")
+    return title, sid
+
 def update_summary(y, m, overwrite=False):
     """Biten ay için özet sekmesine blok ekler. Mevcut ay bloğuna (elle girilmiş eski aylar dahil)
     overwrite=False iken dokunmaz. Değerler hedef ay sekmesine formülle bağlanır."""
@@ -592,14 +560,11 @@ def update_summary(y, m, overwrite=False):
     if sofia_today() <= last:
         print(f"[ÖZET] {EN_FULL[m-1]} {y} henüz bitmedi, özete eklenmiyor")
         return
-    tabs = list_tabs()
-    s_title = f"{ALL_PREFIX} {y}"
-    summ = [t for t in tabs if t[0].strip() == s_title]
-    src = find_tab(tabs, ALL_PREFIX, y, m)
-    if not summ or not src:
-        print(f"[ÖZET] atlandı: özet sekmesi ({s_title}) veya ay sekmesi yok")
+    src = find_tab(list_tabs(), ALL_PREFIX, y, m)
+    if not src:
+        print(f"[ÖZET] atlandı: {TR_MONTHS[m-1]} {y} ay sekmesi yok")
         return
-    s_name, s_id = summ[0][0], summ[0][1]
+    s_name, s_id = ensure_summary_tab(y)
     hdr = svc().spreadsheets().values().get(
         spreadsheetId=SPREADSHEET_ID, range=f"'{s_name}'!1:1").execute().get("values", [[]])
     row = hdr[0] if hdr else []
@@ -678,6 +643,11 @@ def main():
             months.insert(0, (prev.year, prev.month))
         for y, m in months:
             fill_month(y, m, DEFAULT_VARIANT)
+        # Yeni yılın özet sekmesi yılbaşından bir hafta önce hazır olsun
+        try:
+            ensure_summary_tab((sofia_today() + timedelta(days=7)).year)
+        except Exception as e:
+            print(f"[ÖZET] yeni yıl sekmesi açılamadı: {e}")
     else:
         raise SystemExit(f"Bilinmeyen mod: {mode}")
 
