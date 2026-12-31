@@ -216,6 +216,10 @@ def p_volume_bot(ws, we, camp):
          "expression": "botToAgentAccepted+botToAgentRefused+botToAgentVisitorClose+botToAgentLeaveMsg"},
         f_count("botOnlyChats", "Id", [cnd("Status", "Status", "equals", ["0", "1", "2"]),
                                        cnd("ChatType", "ChatType", "equals", ["1"])]),
+        # Bot-only chat'lerin SERVED olanları (botOnlyChats kaçanları da içerir, served'den o çıkarılmaz)
+        f_count("botServedChats", "Id", [cnd("Status0", "Status", "equals", ["0"]),
+                                         cnd("Duration>0", "Duration", "notEquals", ["0"]),
+                                         cnd("ChatType=1", "ChatType", "equals", ["1"])]),
     ]
     return wrap(fields, [flt("RequestedTime", "between", [dstr(ws), dstr(we)]),
                          flt("CampaignId", "equals", list(camp))])
@@ -378,6 +382,8 @@ def fetch_brands(ws, we):
         out[code] = {"total": int(num(v.get("chatRequests"))), "served": int(num(v.get("chats"))),
                      "missed": int(num(v.get("missedChats"))),
                      "bot_only": int(num(v.get("botOnlyChats"))),
+                     # Chats Received by Agents = served − botun served'i
+                     "agent_chats": int(num(v.get("chats"))) - int(num(v.get("botServedChats"))),
                      "b2a_parts": {"accepted": int(num(v.get("botToAgentAccepted"))),
                                    "refused": int(num(v.get("botToAgentRefused"))),
                                    "visitor_close": int(num(v.get("botToAgentVisitorClose"))),
@@ -564,11 +570,13 @@ def fill_workbook(wb, weeks):
             s[f"G{row_s}"] = sat(b["rating"]["avg"])
             s[f"B{row_b}"] = b["bot_only"]; s[f"C{row_b}"] = b["bot_to_agent"]
             s[f"K{row_b}"] = sat(bot_avg(b["bot_rating"]))
+            s[f"E{row_b}"] = b["agent_chats"]          # şablondaki "served − only bot" formülünün yerine
             s[f"F{row_b}"] = b["action_usage"]
             if b["bot_dur"]["n"]:
                 s[f"I{row_b}"] = to_time(b["bot_dur"]["agent"]);  s[f"J{row_b}"] = to_time(b["bot_dur"]["bot"])
             else:
                 mark_manual(s, f"I{row_b}");  mark_manual(s, f"J{row_b}")
+        a[f"E{row_b}"] = f"=SUPERBETIN!E{row_b}+BETSAT!E{row_b}+TURKBET!E{row_b}"
         # ALL CS bot memnuniyeti = üç botun puanlarının ağırlıklı ortalaması
         agg = {k: sum(st["brands"][c]["bot_rating"][k] for c in st["brands"]) for k in ("rated", "r5", "r4", "r3", "r2", "r1")}
         a[f"K{row_b}"] = sat(bot_avg(agg))
